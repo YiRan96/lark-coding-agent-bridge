@@ -949,7 +949,10 @@ function releaseSessionOwner(ctx: CommandContext, scope: string): void {
   try {
     const raw = ctx.sessions?.getRaw?.(scope) as { sessionId?: string } | undefined;
     if (!raw?.sessionId) return;
-    const hook = process.env.BRIDGE_SESSION_OWNER_HOOK ?? 'E:/wwwroot/my-skills/tools/hooks/session-owner.mjs';
+    // hook 路径由环境变量给出，源码里不留本机绝对路径；
+    // 没配就跳过，只是不主动释放 owner 记录，不影响「已停止」本身。
+    const hook = process.env.BRIDGE_SESSION_OWNER_HOOK;
+    if (!hook) return;
     spawn('node', [hook, '--release', raw.sessionId, 'bridge'], {
       stdio: 'ignore',
       windowsHide: true,
