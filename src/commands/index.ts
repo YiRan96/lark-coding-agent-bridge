@@ -8,6 +8,7 @@ import { claudeCapability, codexCapability } from '../agent/capability';
 import { DEFAULT_MODEL, normalizeModelSelection, supportedModels } from '../agent/models';
 import type { AgentAdapter } from '../agent/types';
 import type { ActiveRuns } from '../bot/active-runs';
+import { listMembers, removeMember, upsertMember } from '../bot/access';
 import {
   accountCurrentCard,
   accountFailureCard,
@@ -186,6 +187,9 @@ const handlers: Record<string, Handler> = {
   '/doc': handleDoc,
   '/invite': handleInvite,
   '/remove': handleRemove,
+  '/grant': handleGrant,
+  '/revoke': handleRevoke,
+  '/team': handleTeam,
   '/meeting': handleMeeting,
 };
 
@@ -205,6 +209,10 @@ const ADMIN_COMMANDS = new Set([
   '/ws',
   '/invite',
   '/remove',
+  // 授权名单决定谁能在这个群里跑 agent，只能本人/管理员改
+  '/grant',
+  '/revoke',
+  '/team',
   // Joining a meeting makes the bot visible to every participant and exposes
   // meeting content to the agent — owner/admin only.
   '/meeting',
@@ -952,8 +960,73 @@ function releaseSessionOwner(ctx: CommandContext, scope: string): void {
   }
 }
 
-async function handleStop(args: string, ctx: CommandContext): Promise<void> {
-  const targetScope = args.trim();
+/** 从命令参数里找目标人：优先消息里 @ 的人，其次接受直接给的 open_id。 */
+function resolveMemberTarget(
+  args: string,
+  ctx: CommandContext,
+): { openId: string; name: string } | null {
+  const botOpenId = ctx.channel.botIdentity?.openId;
+  const mentioned = (ctx.msg.mentions ?? []).find((item) => item.openId && item.openId !== botOpenId);
+  if (mentioned?.openId) return { openId: mentioned.openId, name: mentioned.name ?? '' };
+  const raw = args.trim().split(/\s+/)[0] ?? '';
+  if (raw.startsWith('ou_')) return { openId: raw, name: '' };
+  return null;
+}
+
+/**
+ * 授权入口放在 bridge 自己身上：名单写在 ~/.lark-channel/access.json，
+ * 不经过中控台，也不依赖它是否在跑。中控台那侧只在它自己批准时同步一份过去。
+ */
+async function handleGrant(args: string, ctx: CommandContext): Promise<void> {
+  const target = resolveMemberTarget(args, ctx);
+  if (!target) {
+    await reply(
+      ctx,
+      '用法：`/grant @某人` 给可编辑权限，`/grant @某人 read` 给只读；也可以直接给 open_id。',
+    );
+    return;
+  }
+  const access = /\bread\b|只读/i.test(args) ? 'read' : 'edit';
+  const saved = upsertMember(target.openId, { name: target.name, access });
+  await reply(
+    ctx,
+    `✅ 已授权 **${saved.name}**（${saved.access === 'read' ? '只读' : '可编辑'}）。他下一条消息起按这个档位走。`,
+  );
+}
+
+async function handleRevoke(args: string, ctx: CommandContext): Promise<void> {
+  const target = resolveMemberTarget(args, ctx);
+  if (!target) {
+    await reply(ctx, '用法：`/revoke @某人`。');
+    return;
+  }
+  const existed = removeMember(target.openId);
+  await reply(
+    ctx,
+    existed
+      ? `✅ 已撤销 **${target.name || target.openId.slice(-6)}** 的授权，之后按访客处理。`
+      : '这个人不在授权名单里。',
+  );
+}
+
+async function handleTeam(_args: string, ctx: CommandContext): Promise<void> {
+  const members = listMembers();
+  if (members.length === 0) {
+    await reply(ctx, '授权名单为空。用 `/grant @某人` 添加。');
+    return;
+  }
+  const ownerId = ctx.controls.botOwnerId ?? '';
+  const lines = members.map(
+    ({ openId, member }) =>
+      `- ${member.name}（${member.access === 'read' ? '只读' : '可编辑'}）${openId === ownerId ? ' · 本人' : ''}`,
+  );
+  await reply(
+    ctx,
+    `**团队授权（${members.length} 人）**\n${lines.join('\n')}\n\n\`/grant @某人 [read]\` 添加，\`/revoke @某人\` 撤销。名单在 bridge 本地，中控台不开也生效。`,
+  );
+}
+
+async function handleStop(args: string, ctx: CommandContext): Promise<void> {  const targetScope = args.trim();
   if (targetScope && !canRunAdminCommand(ctx.controls.profileConfig, ctx.controls, ctx.msg.senderId).ok) {
     await reply(ctx, '❌ 指定 scope 停止任务仅管理员可用。');
     return;

@@ -94,3 +94,43 @@ export function memberOf(openId: string): TeamMember | null {
   if (!openId) return null;
   return readAccess().members?.[openId] ?? null;
 }
+
+function writeAccess(data: AccessFile): void {
+  writeFileSync(accessFile(), `${JSON.stringify(data, null, 2)}\n`, 'utf8');
+}
+
+/**
+ * 增改成员。这是群里的授权入口（`/grant`）写入的唯一位置，
+ * 不经过任何外部进程——中控台开不开都一样。
+ */
+export function upsertMember(
+  openId: string,
+  member: { name?: string; access?: 'edit' | 'read' },
+): TeamMember {
+  const current = readAccess();
+  const prev = current.members?.[openId];
+  const next: TeamMember = {
+    name: member.name || prev?.name || openId.slice(-6),
+    access: member.access === 'read' ? 'read' : (member.access ?? prev?.access ?? 'edit'),
+  };
+  writeAccess({ members: { ...(current.members ?? {}), [openId]: next } });
+  log.info('access', 'member-upserted', { openId: openId.slice(-6), access: next.access });
+  return next;
+}
+
+/** 撤销成员。返回是否真的删掉了（不在名单里也算成功，避免重复点报错）。 */
+export function removeMember(openId: string): boolean {
+  const current = readAccess();
+  if (!current.members?.[openId]) return false;
+  const members = { ...current.members };
+  delete members[openId];
+  writeAccess({ members });
+  log.info('access', 'member-removed', { openId: openId.slice(-6) });
+  return true;
+}
+
+/** 名单快照，供 `/team` 展示。 */
+export function listMembers(): Array<{ openId: string; member: TeamMember }> {
+  const members = readAccess().members ?? {};
+  return Object.entries(members).map(([openId, member]) => ({ openId, member }));
+}

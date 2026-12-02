@@ -33,12 +33,30 @@ const HTTP_PROBE_TIMEOUT_MS = 5_000;
 const DEAD_THRESHOLD = 3;
 const NETWORK_DOWN_LOG_EVERY = 20; // log roughly every 5min while network is down
 
+/**
+ * 事件静默阈值：连接状态仍报 connected，但这么久没收到任何事件，就当作假死。
+ *
+ * 实测过一次：23:54 起 bridge 收不到任何消息，进程还在、日志里没有任何断开记录、
+ * `getConnectionStatus().state` 一直是 connected，直到手动重启才恢复。SDK 的 ping
+ * watchog 和下面的状态检查都看不见这类「半死连接」，只能靠事件活性兜底。
+ *
+ * 一小时是权衡：夜里群里本来就没人说话，重连一次只是几秒抖动（在跑的 run 是独立
+ * 子进程，不受影响），代价远小于「白天静默失联直到有人发现」。
+ * 可用 KEEPALIVE_SILENT_MINUTES 覆盖（验证时设 1 分钟即可）。
+ */
+const SILENT_RECONNECT_MS =
+  Math.max(1, Number(process.env.KEEPALIVE_SILENT_MINUTES ?? 60)) * 60 * 1000;
+/** 静默重连的冷却：避免阈值刚过就每次 tick 都重连一次。 */
+const SILENT_RECONNECT_COOLDOWN_MS = 60 * 60 * 1000;
+
 export interface KeepaliveDeps {
   channel: LarkChannel;
   /** HTTP probe target, typically `https://open.feishu.cn` or lark equivalent. */
   domain: string;
   /** Force-reconnect callback. Bridge uses `controls.restart`. */
   forceReconnect: () => Promise<void>;
+  /** 最近一次收到事件的时间戳（毫秒）；不给就跳过静默检测。 */
+  lastEventAt?: () => number;
 }
 
 export interface KeepaliveHandle {
@@ -46,11 +64,12 @@ export interface KeepaliveHandle {
 }
 
 export function startKeepalive(deps: KeepaliveDeps): KeepaliveHandle {
-  const { channel, domain, forceReconnect } = deps;
+  const { channel, domain, forceReconnect, lastEventAt } = deps;
 
   let lastTick = 0;
   let consecutiveDown = 0;
   let networkDownTicks = 0;
+  let lastStaleReconnect = 0;
   let stopped = false;
 
   const tick = async (): Promise<void> => {
@@ -83,6 +102,26 @@ export function startKeepalive(deps: KeepaliveDeps): KeepaliveHandle {
       }
       consecutiveDown = 0;
       networkDownTicks = 0;
+
+      // 活性检测：状态正常、但很久没有事件 → 半死连接，主动重连一次
+      const silentSince = lastEventAt?.() ?? 0;
+      const silentMs = silentSince > 0 ? now - silentSince : 0;
+      if (silentMs >= SILENT_RECONNECT_MS && now - lastStaleReconnect >= SILENT_RECONNECT_COOLDOWN_MS) {
+        lastStaleReconnect = now;
+        log.warn('keepalive', 'silent-stale', {
+          silentMinutes: Math.round(silentMs / 60_000),
+          state: status.state,
+        });
+        // 先确认网络/域名可达：不可达就是网络问题，重连也没用，等它自己恢复
+        if (await httpProbe(domain)) {
+          reportMetric('ws_reconnect', 1, { kind: 'silent-stale' });
+          try {
+            await forceReconnect();
+          } catch (err) {
+            log.fail('keepalive', err, { step: 'silent-reconnect' });
+          }
+        }
+      }
       return;
     }
 

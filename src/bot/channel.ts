@@ -4,7 +4,6 @@ import type {
   NormalizedMessage,
 } from '@larksuite/channel';
 import { createLarkChannel } from '@larksuite/channel';
-import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { claudeCapability, codexCapability } from '../agent/capability';
 import { modelLabel, normalizeModelSelection, resolveModelArg } from '../agent/models';
@@ -49,6 +48,7 @@ import {
 } from '../media/attachment';
 import { canUseDm, canUseGroup, requireMentionForChat } from '../policy/access';
 import { memberOf } from './access';
+import { isTaskTurn, markTaskActive, markTaskDone } from './topic-rules';
 import { MeetingManager } from '../meeting/manager';
 import type { VcRequestClient } from '../meeting/api';
 import { attachMeetingAgent, summarizeEndedMeeting } from '../meeting/orchestrator';
@@ -152,75 +152,6 @@ function dangerHitOf(text: string): { label: string; tier: 'gate' | 'confirm' } 
   const testEnv = TEST_ENV_HINT.test(text) && !PROD_ENV_HINT.test(text);
   return { label: rule.label, tier: testEnv && rule.tierInTest ? rule.tierInTest : rule.tier };
 }
-
-/** 群里的任务状态文件（workflows.json / tasks.json）在中控台目录下，只读不写。 */
-function taskStateHome(): string {
-  return process.env.AGENT_AUTOLOOP_HOME ?? `${process.env.USERPROFILE ?? ''}/.agent-autoloop`;
-}
-
-/**
- * 工作流关键词维护在中控台的 workflows.json，读不到就只用内置正则。
- * 它只影响「要不要开话题」的精度，缺文件不该影响任何一轮运行。
- */
-function taskWords(): string[] {
-  try {
-    const raw = JSON.parse(readFileSync(`${taskStateHome()}/console/workflows.json`, 'utf8')) as {
-      workflows?: Record<string, { versions?: Record<string, { match?: unknown[] }> }>;
-    };
-    const words = new Set<string>();
-    for (const flow of Object.values(raw?.workflows ?? {})) {
-      for (const def of Object.values(flow?.versions ?? {})) {
-        for (const word of def?.match ?? []) if (word) words.add(String(word));
-      }
-    }
-    return [...words];
-  } catch {
-    return [];
-  }
-}
-
-/** 同一个人在这个群还有没结束的任务时，追问一律留在话题里。 */
-function hasActiveTask(msg: NormalizedMessage): boolean {
-  try {
-    const raw = JSON.parse(readFileSync(`${taskStateHome()}/console/tasks.json`, 'utf8')) as
-      | Array<{ chatId?: string; sender?: string; status?: string }>
-      | { tasks?: Array<{ chatId?: string; sender?: string; status?: string }> };
-    const tasks = Array.isArray(raw) ? raw : Array.isArray(raw?.tasks) ? raw.tasks : [];
-    const active = ['draft', 'pending', 'running'];
-    return tasks.some(
-      (task) =>
-        task.chatId === msg.chatId && task.sender === msg.senderId && active.includes(String(task.status)),
-    );
-  } catch {
-    return false;
-  }
-}
-
-/** 纯问答（「这个接口怎么改」「群成员有哪些」）不开话题；只有任务特征命中才开。 */
-function isTaskTurn(msg: NormalizedMessage): boolean {
-  const text = String(msg.content ?? '');
-  if (!text.trim()) return false;
-  if (/新任务|新需求|新问题|另一个问题|另一个任务|另一件事|换个话题/i.test(text)) return true;
-  if (
-    /(?:查|排查|定位|修|修复|跟进|处理)[^。！？!?\n]{0,12}(?:bug|缺陷|故障)|(?:开发|实现|新增|加|做)[^。！？!?\n]{0,8}新功能|新功能(?:需求|开发)/i.test(
-      text,
-    )
-  ) {
-    return true;
-  }
-  if (taskWords().some((word) => word && text.includes(word))) return true;
-  if (
-    /(生产|线上|正式)[^，。]{0,8}(故障|宕机|报警|报错|异常|挂了|打不开|白屏|超时|崩溃|不可用)/.test(text) ||
-    /宕机|报警|崩溃|白屏|打不开|无法使用/.test(text)
-  ) {
-    return true;
-  }
-  if (/发版|上线|发布|部署|回滚/.test(text) && !/记录|历史|情况|进度|日志|哪次/.test(text)) return true;
-  if (/\b[A-Z][A-Z0-9]{1,9}(?:-\d{2,6})+\b/.test(text) || /#\d{2,6}\b/.test(text)) return true;
-  return hasActiveTask(msg);
-}
-
-
 
 const BRIDGE_AGENT_INSTRUCTIONS = [
   '你在 bridge 进程中运行，普通 lark-cli 会继承 LARK_CHANNEL=1 并进入 bridge-bound 模式。',
@@ -476,8 +407,11 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
   // Counter for stdout reconnect escalation; reset on `reconnected`.
   let consecutiveReconnects = 0;
 
+  // 事件活性时间戳：keepalive 靠它发现「连接状态正常、但事件不再推送」的半死连接
+  let lastEventAt = Date.now();
   channel.on({
     message: async (msg) => {
+      lastEventAt = Date.now();
       await withTrace({ chatId: msg.chatId, msgId: msg.messageId }, () =>
         intakeMessage({
           channel,
@@ -500,6 +434,7 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
       log.info('intake', 'reject', { chatId: evt.chatId, reason: evt.reason });
     },
     cardAction: async (evt) => {
+      lastEventAt = Date.now();
       await withTrace({ chatId: evt.chatId, msgId: evt.messageId }, async () => {
         await handleCardAction({
           channel,
@@ -520,6 +455,7 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
       }).catch((err) => log.fail('cardAction', err));
     },
     comment: async (evt) => {
+      lastEventAt = Date.now();
       await withTrace({ chatId: 'comment' }, async () => {
         await handleCommentMention({
           channel,
@@ -648,6 +584,8 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
     channel,
     domain: probeDomain,
     forceReconnect: () => controls.restart(),
+    // 事件静默检测：状态报 connected 但一小时没事件，就主动重连
+    lastEventAt: () => lastEventAt,
   });
 
   return {
@@ -1184,7 +1122,12 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
   // topic discussion breaks visually.
   // 群顶层 @ 消息先本地判一次要不要开话题：私聊不开，话题内的消息继续跟话题，
   // 只有命中任务特征才新开。判定只读本地状态文件，中控台不在线也照常工作。
-  const wantThread = lastMsg.chatType === 'p2p' ? false : Boolean(lastMsg.threadId) ? true : isTaskTurn(lastMsg);
+  const wantThread =
+    lastMsg.chatType === 'p2p'
+      ? false
+      : Boolean(lastMsg.threadId)
+        ? true
+        : isTaskTurn(String(lastMsg.content ?? ''), scope, lastMsg.senderId);
   const sendOpts = {
     replyTo: lastMsg.messageId,
     ...(wantThread ? { replyInThread: true } : {}),
@@ -1340,6 +1283,8 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
   // 用户至少能确认消息已经被收到，不会因为「没动静」重复发送。
   const reactionPromise = addWorkingReaction(channel, lastMsg.messageId);
   let finalTerminal: RunState['terminal'] = 'done';
+  // 记下「这个 scope 有任务在跑」：同一人追问时据此判断要不要留在话题里
+  markTaskActive(scope, firstMsg.senderId);
 
   try {
     if (cotEnabled) {
@@ -1558,6 +1503,7 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
     log.fail('stream', err);
   } finally {
     activePolicyFingerprints.delete(scope);
+    markTaskDone(scope);
     scheduleWorkingReactionCleanup(channel, lastMsg.messageId, reactionPromise, finalTerminal);
   }
 }
