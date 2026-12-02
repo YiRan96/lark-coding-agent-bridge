@@ -33,32 +33,12 @@ const HTTP_PROBE_TIMEOUT_MS = 5_000;
 const DEAD_THRESHOLD = 3;
 const NETWORK_DOWN_LOG_EVERY = 20; // log roughly every 5min while network is down
 
-/**
- * 事件静默阈值：连接状态仍报 connected，但这么久没收到任何事件，就当作假死。
- *
- * 实测到的假死不固定在「空闲多久」：一次重启后 3 分钟就收不到，另一次静默 18 分钟后
- * 收不到，其间还夹着一次重启后 10 分钟仍正常。共同点是——进程活着、日志没有任何断开、
- * `getConnectionStatus().state` 一直是 connected，只能靠事件活性兜底。
- *
- * 15 分钟是折中：白天群里有消息时根本不会触发；夜里每 15 分钟检查一次，
- * 有任务在跑就跳过（`restart()` 会杀子进程），代价远小于「白天静默失联直到有人发现」。
- * 可用 KEEPALIVE_SILENT_MINUTES 覆盖（验证时设 1 分钟即可）。
- */
-const SILENT_RECONNECT_MS =
-  Math.max(1, Number(process.env.KEEPALIVE_SILENT_MINUTES ?? 15)) * 60 * 1000;
-/** 静默重连的冷却：避免阈值刚过就每次 tick 都重连一次。 */
-const SILENT_RECONNECT_COOLDOWN_MS = 60 * 60 * 1000;
-
 export interface KeepaliveDeps {
   channel: LarkChannel;
   /** HTTP probe target, typically `https://open.feishu.cn` or lark equivalent. */
   domain: string;
   /** Force-reconnect callback. Bridge uses `controls.restart`. */
   forceReconnect: () => Promise<void>;
-  /** 最近一次收到事件的时间戳（毫秒）；不给就跳过静默检测。 */
-  lastEventAt?: () => number;
-  /** 是否有任务正在跑。重连 = `controls.restart()`，会杀掉 claude 子进程，所以有活就先不重连。 */
-  hasActiveRun?: () => boolean;
 }
 
 export interface KeepaliveHandle {
@@ -66,13 +46,11 @@ export interface KeepaliveHandle {
 }
 
 export function startKeepalive(deps: KeepaliveDeps): KeepaliveHandle {
-  const { channel, domain, forceReconnect, lastEventAt, hasActiveRun } = deps;
+  const { channel, domain, forceReconnect } = deps;
 
   let lastTick = 0;
   let consecutiveDown = 0;
   let networkDownTicks = 0;
-  let lastStaleReconnect = 0;
-  let staleDeferredLogged = false;
   let stopped = false;
 
   const tick = async (): Promise<void> => {
@@ -105,40 +83,6 @@ export function startKeepalive(deps: KeepaliveDeps): KeepaliveHandle {
       }
       consecutiveDown = 0;
       networkDownTicks = 0;
-
-      // 活性检测：状态正常、但很久没有事件 → 半死连接，主动重连一次
-      const silentSince = lastEventAt?.() ?? 0;
-      const silentMs = silentSince > 0 ? now - silentSince : 0;
-      if (silentMs < SILENT_RECONNECT_MS) {
-        staleDeferredLogged = false;
-        return;
-      }
-      if (now - lastStaleReconnect < SILENT_RECONNECT_COOLDOWN_MS) return;
-      // 有任务在跑就先不动：restart() 会连子进程一起杀掉，宁可晚几十秒恢复连接
-      if (hasActiveRun?.()) {
-        if (!staleDeferredLogged) {
-          staleDeferredLogged = true;
-          log.info('keepalive', 'silent-stale-deferred', {
-            silentMinutes: Math.round(silentMs / 60_000),
-            reason: 'run-active',
-          });
-        }
-        return;
-      }
-      lastStaleReconnect = now;
-      log.warn('keepalive', 'silent-stale', {
-        silentMinutes: Math.round(silentMs / 60_000),
-        state: status.state,
-      });
-      // 先确认网络/域名可达：不可达就是网络问题，重连也没用，等它自己恢复
-      if (await httpProbe(domain)) {
-        reportMetric('ws_reconnect', 1, { kind: 'silent-stale' });
-        try {
-          await forceReconnect();
-        } catch (err) {
-          log.fail('keepalive', err, { step: 'silent-reconnect' });
-        }
-      }
       return;
     }
 

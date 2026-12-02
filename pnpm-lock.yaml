@@ -4,6 +4,11 @@ settings:
   autoInstallPeers: true
   excludeLinksFromLockfile: false
 
+overrides:
+  '@larksuite/channel': 0.6.1
+  '@larksuiteoapi/node-sdk': 1.76.0
+  ws: 8.22.1
+
 importers:
 
   .:
@@ -12,7 +17,7 @@ importers:
         specifier: ^1.4.0
         version: 1.4.0
       '@larksuite/channel':
-        specifier: ^0.6.1
+        specifier: 0.6.1
         version: 0.6.1
       commander:
         specifier: ^12.1.0
@@ -472,8 +477,8 @@ packages:
     resolution: {integrity: sha512-touDREgE7c2KNx2HuzELexCMbVpB+gO54Sn0oOeB9axlekIDeku9HxzJBoRTocXtnykegk39NMC8QgPmSI3fTQ==}
     engines: {node: '>=18'}
 
-  '@larksuiteoapi/node-sdk@1.77.0':
-    resolution: {integrity: sha512-ms59x9idWwH86jnxKPspxvo9g5dZev9Ixx0G/uPxNSfPYkhBA76tLljS90NXcqV7tU8RHgdcMS87+z+D03yWTg==}
+  '@larksuiteoapi/node-sdk@1.76.0':
+    resolution: {integrity: sha512-v/bxQNCugwAmMPbZtBGJtSu8hdQLiB1/29Jr+GBIG18DyQ4LYyp7gxQ74pkhXVSuoUeH4v+/ZHAw/SW+KMrj2g==}
 
   '@napi-rs/wasm-runtime@1.1.6':
     resolution: {integrity: sha512-ZLv/JdUfkvOy9eCnnBaGfiO+XimbjebAeO+MRQqD/B+FR1tnRN0tpKSJHRbE8sFfS6aqsXZ67TQjfwfsxULVbg==}
@@ -2122,8 +2127,8 @@ packages:
     engines: {node: '>=8'}
     hasBin: true
 
-  ws@8.23.1:
-    resolution: {integrity: sha512-1rzWDSN0NOi3tpwgHsQExjWRoKUGtjCkJ2gZRaaRtzhYLboMytOI9pj9PU7yCgY37auqdd4OyLofZDbkeuZmPA==}
+  ws@8.22.1:
+    resolution: {integrity: sha512-oyL6OPYme/CmiFvNuGzeoxCJ4nOrZE2O1FwM9MWM1AsGri6nLXB2pg+lNA8aLeXMSav0J6eIVS1j6vUPzUtK9g==}
     engines: {node: '>=10.0.0'}
     peerDependencies:
       bufferutil: ^4.0.1
@@ -2349,7 +2354,7 @@ snapshots:
 
   '@larksuite/channel@0.6.1':
     dependencies:
-      '@larksuiteoapi/node-sdk': 1.77.0
+      '@larksuiteoapi/node-sdk': 1.76.0
       https-proxy-agent: 9.0.0
     transitivePeerDependencies:
       - bufferutil
@@ -2357,7 +2362,7 @@ snapshots:
       - supports-color
       - utf-8-validate
 
-  '@larksuiteoapi/node-sdk@1.77.0':
+  '@larksuiteoapi/node-sdk@1.76.0':
     dependencies:
       axios: 1.22.0
       lodash.identity: 3.0.0
@@ -2365,7 +2370,7 @@ snapshots:
       lodash.pickby: 4.6.0
       protobufjs: 7.6.6
       qs: 6.17.1
-      ws: 8.23.1
+      ws: 8.22.1
     transitivePeerDependencies:
       - bufferutil
       - debug
@@ -3827,4 +3832,4 @@ snapshots:
       siginfo: 2.0.0
       stackback: 0.0.2
 
-  ws@8.23.1: {}
+  ws@8.22.1: {}

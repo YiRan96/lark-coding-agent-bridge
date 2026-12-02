@@ -96,7 +96,12 @@
     "onlyBuiltDependencies": [
       "esbuild",
       "protobufjs"
-    ]
+    ],
+    "overrides": {
+      "@larksuite/channel": "0.6.1",
+      "@larksuiteoapi/node-sdk": "1.76.0",
+      "ws": "8.22.1"
+    }
   },
   "keywords": [
     "feishu",
