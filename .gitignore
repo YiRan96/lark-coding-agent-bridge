@@ -14,6 +14,13 @@ web/dist/
 .env.*.local
 .npmrc
 
+# 运行时凭据与授权名单：正常只存在于 ~/.lark-channel，
+# 这里兜底防止有人把本机文件拷进仓库时误提交
+/access.json
+/secrets.enc
+/config.json
+/*.override
+
 .DS_Store
 .idea/
 .vscode/
