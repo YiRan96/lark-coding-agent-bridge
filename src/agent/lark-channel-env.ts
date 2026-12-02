@@ -1,4 +1,5 @@
 import { join } from 'node:path';
+import { traceEnv } from '../core/logger';
 
 export interface LarkChannelEnvContext {
   profile?: string;
@@ -26,6 +27,9 @@ export function buildLarkChannelEnv(context?: LarkChannelEnvContext): NodeJS.Pro
 
   const larkCliConfigDir = nonEmpty(context?.larkCliConfigDir);
   if (larkCliConfigDir) env.LARKSUITE_CLI_CONFIG_DIR = larkCliConfigDir;
+
+  // 本轮消息定位：供后台任务与 dispatcher 自动找到群/话题/消息
+  Object.assign(env, traceEnv());
 
   return env;
 }

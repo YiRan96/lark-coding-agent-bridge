@@ -60,9 +60,28 @@ export interface LogContext {
   traceId?: string;
   chatId?: string;
   msgId?: string;
+  /** 话题 id：群里的任务轮次在话题内回复，子进程要用它定位。 */
+  threadId?: string;
+  /** 原始消息 id（与 msgId 同义，flush 链路用这个名字传）。 */
+  messageId?: string;
 }
 
 const als = new AsyncLocalStorage<LogContext>();
+
+/**
+ * 当前追踪上下文 → 子进程环境变量。
+ * bridge 派发的 agent 子进程（以及它调用的 dispatcher）本身拿不到闭包里的上下文，
+ * 只能靠环境变量定位「这一轮是哪个群的哪条消息」，否则回消息时无从定位。
+ */
+export function traceEnv(): Record<string, string> {
+  const ctx = als.getStore() ?? {};
+  const env: Record<string, string> = {};
+  if (ctx.chatId) env.LARK_CHAT_ID = ctx.chatId;
+  if (ctx.threadId) env.LARK_THREAD_ID = ctx.threadId;
+  const messageId = ctx.messageId ?? ctx.msgId;
+  if (messageId) env.LARK_MESSAGE_ID = messageId;
+  return env;
+}
 
 let stream: WriteStream | null = null;
 let currentDate = '';

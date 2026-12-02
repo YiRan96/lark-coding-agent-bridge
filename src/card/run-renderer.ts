@@ -5,6 +5,39 @@ import { toolBodyMd, toolHeaderText } from './tool-render';
 const REASONING_MAX = 1500;
 const COLLAPSE_TOOL_THRESHOLD = 3;
 
+function cardHeaderTitle(state: RunState): string {
+  if (state.terminal === 'interrupted') return '⏹ 已中断';
+  if (state.terminal === 'idle_timeout') return '⏱ 已超时';
+  if (state.terminal === 'error') return '❌ 执行失败';
+  if (state.terminal === 'done') return '✅ 已完成';
+  return '▶️ 正在执行';
+}
+
+function cardHeaderTemplate(state: RunState): string {
+  if (state.terminal === 'error') return 'red';
+  if (state.terminal === 'interrupted' || state.terminal === 'idle_timeout') return 'grey';
+  if (state.terminal === 'done') return 'green';
+  return 'blue';
+}
+
+/**
+ * 把正文最后一行的统计尾行拆出来（`仓库 · 第 N 轮 · 模型 · 92% · 15s`）。
+ * 判据取行为特征而不是固定前缀：含「第 N 轮」或占比「N%」，或末尾是耗时「Ns / NmNs」。
+ * 正文最后一行碰巧长得像统计行才会误判，代价是那一行变小字，不影响内容。
+ */
+export function splitStatsNote(content: string): { body: string; stats: string } {
+  const text = String(content ?? '');
+  const idx = text.lastIndexOf('\n');
+  const body = idx >= 0 ? text.slice(0, idx) : '';
+  const last = (idx >= 0 ? text.slice(idx + 1) : text).trim();
+  const looksStats =
+    last.length > 0 &&
+    last.includes(' · ') &&
+    (/第 \d+ 轮/.test(last) || /\d+%/.test(last) || /\d+(?:m\d+)?s$/.test(last));
+  if (!looksStats) return { body: text, stats: '' };
+  return { body, stats: last };
+}
+
 interface ToolGroup {
   kind: 'tools';
   tools: ToolEntry[];
@@ -22,14 +55,34 @@ export interface RunCardRenderOptions {
 export function renderCard(state: RunState, options: RunCardRenderOptions = {}): object {
   const elements: object[] = [];
 
-  if (state.reasoning.content) {
-    elements.push(reasoningPanel(state.reasoning.content, state.reasoning.active));
+  // 运行中：进度与「终止」并排贴在最上面。卡片 header 本身放不了按钮，
+  // 所以用一行 column_set：左列吃满宽度显示当前阶段，右列放按钮。
+  if (state.terminal === 'running') {
+    elements.push({
+      tag: 'column_set',
+      columns: [
+        {
+          tag: 'column',
+          width: 'weighted',
+          weight: 1,
+          vertical_align: 'center',
+          elements: [footerStatus(state.footer ?? 'thinking')],
+        },
+        { tag: 'column', width: 'auto', vertical_align: 'center', elements: [stopButton(options)] },
+      ],
+    });
   }
+
+  // 思考过程面板已按需求下线：同事看的是结论，逐字滚动的思考会把正文挤下去。
+  // 保留 reasoningPanel() 实现以便需要时恢复，但默认不进卡片。
 
   for (const group of groupBlocks(state.blocks)) {
     if (group.kind === 'text') {
       if (group.content.trim()) {
-        elements.push(markdown(group.content));
+        // 尾行统计单独成块：斜体 + notation 小字号，避免和正文混在一起
+        const split = splitStatsNote(group.content);
+        if (split.body.trim()) elements.push(markdown(split.body));
+        if (split.stats) elements.push(noteMd(`_${split.stats}_`));
       }
     } else {
       elements.push(...renderToolGroup(group.tools, state.terminal !== 'running'));
@@ -47,10 +100,7 @@ export function renderCard(state: RunState, options: RunCardRenderOptions = {}):
     elements.push(noteMd('_（未返回内容）_'));
   }
 
-  if (state.terminal === 'running') {
-    if (state.footer) elements.push(footerStatus(state.footer));
-    elements.push(stopButton(options));
-  }
+  // 运行中的进度与终止按钮已经在卡片顶部，这里不再重复追加
 
   // Mask raw emails across every text field so the Feishu tenant audit doesn't
   // reject the (streamed) card with a 400 EMAIL_ADDRESS — see mask-email.ts.
@@ -59,6 +109,11 @@ export function renderCard(state: RunState, options: RunCardRenderOptions = {}):
     config: {
       streaming_mode: state.terminal === 'running',
       summary: { content: summaryText(state) },
+    },
+    // 卡头用纯文本标题 + 模板色：飞书折叠后只剩这一行，状态一眼能看见
+    header: {
+      title: { tag: 'plain_text', content: cardHeaderTitle(state) },
+      template: cardHeaderTemplate(state),
     },
     body: { elements },
   });
@@ -195,12 +250,13 @@ function stopButton(options: RunCardRenderOptions): object {
 }
 
 function footerStatus(status: Exclude<FooterStatus, null>): object {
+  // 省略号表示「还在继续」，否则静态文案看起来像卡住了
   const text =
     status === 'thinking'
-      ? '🧠 正在思考'
+      ? '🧠 正在思考...'
       : status === 'tool_running'
-        ? '🧰 正在调用工具'
-        : '✍️ 正在输出';
+        ? '🧰 正在调用工具...'
+        : '✍️ 正在输出...';
   return noteMd(text);
 }
 

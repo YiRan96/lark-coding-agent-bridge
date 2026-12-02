@@ -1,6 +1,7 @@
 import type {
   ApiMessageItem,
   LarkChannel,
+  NormalizedMessage,
   RawMessageEvent,
 } from '@larksuite/channel';
 import { normalize } from '@larksuite/channel';
@@ -273,4 +274,45 @@ export function renderQuotedBlock(quotes: QuotedContext[]): string {
     return `<quoted_message ${attrs}>\n${q.content}\n</quoted_message>`;
   });
   return parts.join('\n');
+}
+
+/**
+ * 话题内消息缓存。开了「获取群组中所有消息」(im:message.group_msg) 之后，
+ * 话题里没 @ bot 的消息也会以事件到达——这些正是 agent 被拉进话题时最需要的上下文，
+ * 但它们不会触发 run。按 scope 在内存里攒一份，等新 session 建起来时注入。
+ *
+ * 纯内存不落盘：bridge 重启后缓存为空，调用方回落到 fetchTopicContext 的 API 拉取。
+ */
+const TOPIC_BUFFER_MAX = 100;
+const TOPIC_CONTEXT_MAX = 40;
+
+const topicBufferByScope = new Map<string, QuotedContext[]>();
+
+export function recordTopicBuffer(scope: string, msg: NormalizedMessage, botOpenId?: string): void {
+  if (botOpenId && msg.senderId === botOpenId) return;
+  if (!msg.content || !msg.content.trim()) return;
+  let list = topicBufferByScope.get(scope);
+  if (!list) {
+    list = [];
+    topicBufferByScope.set(scope, list);
+  }
+  if (list.some((item) => item.messageId === msg.messageId)) return;
+  list.push({
+    messageId: msg.messageId,
+    senderId: msg.senderId,
+    ...(msg.senderName ? { senderName: msg.senderName } : {}),
+    createdAt:
+      Number.isFinite(msg.createTime) && msg.createTime > 0
+        ? new Date(msg.createTime).toISOString()
+        : '',
+    rawContentType: msg.rawContentType,
+    content: msg.content,
+  });
+  if (list.length > TOPIC_BUFFER_MAX) list.splice(0, list.length - TOPIC_BUFFER_MAX);
+}
+
+export function takeTopicBuffer(scope: string, excludeIds: Set<string>): QuotedContext[] {
+  const list = topicBufferByScope.get(scope);
+  if (!list || list.length === 0) return [];
+  return list.filter((item) => !excludeIds.has(item.messageId)).slice(-TOPIC_CONTEXT_MAX);
 }

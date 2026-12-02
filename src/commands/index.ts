@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { spawn } from 'node:child_process';
 import { readFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { dirname, isAbsolute } from 'node:path';
@@ -298,9 +299,11 @@ async function reply(ctx: CommandContext, markdown: string): Promise<void> {
 }
 
 function commandReplyOptions(ctx: CommandContext): { replyTo: string; replyInThread?: true } {
+  // 命令回复不主动开话题：上游在话题群里对 /new、/stop、/status 也一律 replyInThread，
+  // 于是每条命令都新建一个话题，把会话列表刷乱。只在原消息本来就在话题里时跟随。
   return {
     replyTo: ctx.msg.messageId,
-    ...(ctx.chatMode === 'topic' && ctx.msg.threadId ? { replyInThread: true as const } : {}),
+    ...(ctx.msg.threadId ? { replyInThread: true as const } : {}),
   };
 }
 
@@ -846,6 +849,109 @@ function formatOwnerState(ctx: CommandContext): string {
   return `${state} owner=${owner}${refreshed}`;
 }
 
+/** 飞书卡片消息读回来是任意结构，这里只关心正文元素。 */
+type RawCardShape = {
+  body?: { elements?: Array<{ tag?: string; [key: string]: unknown }>; [key: string]: unknown };
+  config?: Record<string, unknown>;
+  header?: Record<string, unknown>;
+};
+
+/** 读回一张卡片的原始内容；读不到返回 null（调用方自行降级）。 */
+async function fetchRawCard(ctx: CommandContext, messageId: string): Promise<RawCardShape | null> {
+  try {
+    const client = (
+      ctx.channel as unknown as {
+        rawClient?: {
+          im?: {
+            v1?: {
+              message?: {
+                get(arg: unknown): Promise<{ data?: { items?: Array<{ body?: { content?: string } }> } }>;
+              };
+            };
+          };
+        };
+      }
+    ).rawClient;
+    const res = await client?.im?.v1?.message?.get({
+      path: { message_id: messageId },
+      params: { card_msg_content_type: 'user_card_content' },
+    });
+    const items = res?.data?.items ?? [];
+    const parsed = JSON.parse(items[0]?.body?.content ?? 'null') as RawCardShape | null;
+    return parsed && Array.isArray(parsed.body?.elements) ? parsed : null;
+  } catch (err) {
+    log.warn('command', 'stop-card-read-failed', {
+      messageId,
+      err: err instanceof Error ? err.message : String(err),
+    });
+    return null;
+  }
+}
+
+/**
+ * 终止按钮点到一轮已经不在内存里的记录时（bridge 重启过、或这一轮已自然结束），
+ * 旧卡片会永远停在「正在输出…」并留着终止按钮，点了看不到任何变化。
+ * 这里把被点击的卡片原地改成「已中断」：能读到原卡片就保留正文，读不到就退化成最简终态卡。
+ */
+async function patchStaleRunCard(ctx: CommandContext, messageId: string): Promise<void> {
+  const existing = await fetchRawCard(ctx, messageId);
+  let card: RawCardShape;
+  if (!existing) {
+    card = renderCard({
+      blocks: [],
+      reasoning: { content: '', active: false },
+      footer: null,
+      terminal: 'interrupted',
+    }) as RawCardShape;
+  } else {
+    const elements = (existing.body?.elements ?? []).filter((el) => el?.tag !== 'column_set');
+    elements.push({
+      tag: 'markdown',
+      content: '_⏹ 本轮已结束，卡片补记为已中断_',
+      text_size: 'notation',
+    });
+    card = {
+      ...existing,
+      config: { ...(existing.config ?? {}), streaming_mode: false, summary: { content: '已中断' } },
+      header: {
+        ...(existing.header ?? {}),
+        title: { tag: 'plain_text', content: '⏹ 已中断' },
+        template: 'grey',
+      },
+      body: { ...existing.body, elements },
+    };
+  }
+  await ctx.channel.updateCard(messageId, card);
+  log.info('command', 'stop-stale-card-patched', { messageId });
+}
+
+/** 只在卡片还是运行中形态（有进度列）时才补终态，避免把已经结束的卡片又刷一遍。 */
+async function patchRunCardIfRunning(ctx: CommandContext, messageId: string): Promise<void> {
+  const existing = await fetchRawCard(ctx, messageId);
+  const hasProgress = Boolean(existing?.body?.elements?.some((el) => el?.tag === 'column_set'));
+  if (existing && !hasProgress) {
+    log.info('command', 'stop-card-already-final', { messageId });
+    return;
+  }
+  await patchStaleRunCard(ctx, messageId);
+}
+
+/** 终止后释放会话占用：本侧僵死会让同一个人下一次消息一直排队。 */
+function releaseSessionOwner(ctx: CommandContext, scope: string): void {
+  try {
+    const raw = ctx.sessions?.getRaw?.(scope) as { sessionId?: string } | undefined;
+    if (!raw?.sessionId) return;
+    const hook = process.env.BRIDGE_SESSION_OWNER_HOOK ?? 'E:/wwwroot/my-skills/tools/hooks/session-owner.mjs';
+    spawn('node', [hook, '--release', raw.sessionId, 'bridge'], {
+      stdio: 'ignore',
+      windowsHide: true,
+      detached: true,
+    }).unref();
+  } catch {
+    // 释放失败不影响「已停止」这件事本身
+  }
+}
+
 async function handleStop(args: string, ctx: CommandContext): Promise<void> {
   const targetScope = args.trim();
   if (targetScope && !canRunAdminCommand(ctx.controls.profileConfig, ctx.controls, ctx.msg.senderId).ok) {
@@ -854,11 +960,38 @@ async function handleStop(args: string, ctx: CommandContext): Promise<void> {
   }
   const scope = targetScope || ctx.scope;
   const ok = ctx.activeRuns.interrupt(scope);
+  releaseSessionOwner(ctx, scope);
   log.info('command', 'stop', {
     scope,
     targeted: Boolean(targetScope),
     interrupted: ok,
   });
+
+  let stalePatched = false;
+  if (!targetScope && ctx.fromCardAction && ctx.msg?.messageId) {
+    if (!ok) {
+      // 卡片回调点「终止」时 run 已不在内存：把那张旧卡片原地置为已中断
+      try {
+        await patchStaleRunCard(ctx, ctx.msg.messageId);
+        stalePatched = true;
+      } catch (err) {
+        log.warn('command', 'stop-stale-card-failed', {
+          err: err instanceof Error ? err.message : String(err),
+        });
+      }
+    } else {
+      // 打断成功后由渲染循环收尾；这里兜一次，防止卡片停在「正在输出」
+      const cardId = ctx.msg.messageId;
+      setTimeout(() => {
+        patchRunCardIfRunning(ctx, cardId).catch((err: unknown) => {
+          log.warn('command', 'stop-card-probe-failed', {
+            err: err instanceof Error ? err.message : String(err),
+          });
+        });
+      }, 1500);
+    }
+  }
+
   if (targetScope) {
     await reply(
       ctx,
@@ -866,9 +999,17 @@ async function handleStop(args: string, ctx: CommandContext): Promise<void> {
         ? `已请求停止 \`${scope}\`。`
         : `未找到正在运行的任务：\`${scope}\`。`,
     );
+    return;
   }
-  // No reply for the current IM scope: if there was a run, its in-flight
-  // render loop will mark the card as interrupted and re-render.
+  // 当前会话也给一句回执：原先点了终止没有任何反馈，用户不知道点没点上
+  await reply(
+    ctx,
+    ok
+      ? '已停止当前任务。'
+      : stalePatched
+        ? '这一轮已经结束，卡片已标记为已中断。'
+        : '当前没有正在运行的任务。',
+  );
 }
 
 async function handleTimeout(args: string, ctx: CommandContext): Promise<void> {

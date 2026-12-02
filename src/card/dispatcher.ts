@@ -14,6 +14,7 @@ import type { SessionStore } from '../session/store';
 import type { WorkspaceStore } from '../workspace/store';
 import { commandSessionCatalogIdentity } from '../bot/session-catalog-identity';
 import { lookupMessageThreadId } from '../bot/thread-id';
+import { handleApprovalClick, type ApprovalChannel } from './approval';
 
 /** Marker key on a button's value object that flags the cardAction as
  * a callback that should be forwarded back to the agent instead
@@ -49,6 +50,15 @@ export async function handleCardAction(deps: CardDispatchDeps): Promise<void> {
 
   const operatorId = deps.evt.operator.openId;
   const chatId = deps.evt.chatId;
+
+  // 本地审批卡优先：审批人是 bot 主人，往往不在 profile 的 allowedUsers 里，
+  // 所以必须排在 access 检查之前，否则本人点「批准」会被静默吞掉。
+  const approval = await handleApprovalClick({
+    channel: deps.channel as unknown as ApprovalChannel,
+    value: payload,
+    operatorId,
+  });
+  if (approval !== false) return;
 
   // CardKit 2.0 form submits drop user-input values from action.value; they
   // arrive on raw.action.form_value. The SDK forwards the raw event when
