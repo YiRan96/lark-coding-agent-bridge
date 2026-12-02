@@ -584,8 +584,10 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
     channel,
     domain: probeDomain,
     forceReconnect: () => controls.restart(),
-    // 事件静默检测：状态报 connected 但一小时没事件，就主动重连
+    // 事件静默检测：状态报 connected 但长期没事件，就主动重连
     lastEventAt: () => lastEventAt,
+    // 重连会杀掉正在跑的 claude 子进程，有活时先跳过
+    hasActiveRun: () => activeRuns.busy,
   });
 
   return {

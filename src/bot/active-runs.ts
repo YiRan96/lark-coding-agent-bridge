@@ -11,6 +11,14 @@ export class ActiveRuns {
   private pauseDepth = 0;
   private pauseReason: string | undefined;
 
+  /**
+   * 是否有任务正在跑（或已占位）。
+   * `controls.restart()` 会连同 claude 子进程一起杀掉，所以看门狗在重连前必须问一句。
+   */
+  get busy(): boolean {
+    return this.handles.size > 0 || this.reservations.size > 0;
+  }
+
   reserve(chatId: string): (() => void) | undefined {
     if (this.handles.has(chatId) || this.reservations.has(chatId)) return undefined;
     this.reservations.add(chatId);
