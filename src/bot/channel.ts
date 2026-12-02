@@ -130,7 +130,15 @@ const DANGER_RULES: DangerRule[] = [
     tierInTest: 'confirm',
     unless: /怎么|如何|什么时候|流程|规范|文档|记录|历史|上次|吗|多久/,
   },
-  { label: '服务操作', re: /重启|停服|停止服务|kill\s|关机/i, tier: 'gate', tierInTest: 'confirm' },
+  {
+    label: '服务操作',
+    re: /重启|停服|停止服务|kill\s|关机/i,
+    tier: 'gate',
+    tierInTest: 'confirm',
+    // 「重启后 / 已经重启过 / 重启完了」是在描述状态，不是要执行动作。
+    // 不排掉的话，聊一句「bridge 重启后还是老样子」就会被拦下来等审批。
+    unless: /重启(?:后|过|了|完|之后)|已重启|刚重启|重启的/,
+  },
   { label: '密钥/权限变更', re: /新建密钥|轮换密钥|改权限|加管理员|提权/i, tier: 'gate' },
   { label: '花钱', re: /付费|充值|付款|花钱|购买|下单/i, tier: 'confirm' },
 ];
