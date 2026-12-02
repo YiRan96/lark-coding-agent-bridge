@@ -50,6 +50,8 @@ type Group = ToolGroup | TextGroup;
 
 export interface RunCardRenderOptions {
   signCallback?: (action: string) => string;
+  /** 发起这一轮的人；按钮回调靠它判断「谁能点终止」。 */
+  senderId?: string;
 }
 
 export function renderCard(state: RunState, options: RunCardRenderOptions = {}): object {
@@ -237,6 +239,8 @@ function noteMd(content: string): object {
 
 function stopButton(options: RunCardRenderOptions): object {
   const value: Record<string, unknown> = { cmd: 'stop' };
+  // 带上发起人：卡片在群里人人可见，别人点「终止」不该停掉发起人的任务
+  if (options.senderId) value.by = options.senderId;
   if (options.signCallback) {
     value.__bridge_cb = true;
     value.bridge_token = options.signCallback('stop');

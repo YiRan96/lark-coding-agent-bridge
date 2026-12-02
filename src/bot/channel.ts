@@ -1255,6 +1255,7 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
   };
   const cardRenderOptions = callbackAuth
     ? {
+        senderId: firstMsg.senderId,
         signCallback: (action: string) =>
           callbackAuth.sign({
             runId: execution.runId,

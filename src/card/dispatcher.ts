@@ -7,7 +7,7 @@ import type { ProcessPool } from '../bot/process-pool';
 import type { CallbackAuth } from './callback-auth';
 import { runCommandHandler, type CommandContext, type Controls } from '../commands';
 import { log } from '../core/logger';
-import { canUseDm, canUseGroup } from '../policy/access';
+import { canRunAdminCommand, canUseDm, canUseGroup } from '../policy/access';
 import type { RunExecutor } from '../runtime/run-executor';
 import type { SessionCatalog } from '../session/catalog';
 import type { SessionStore } from '../session/store';
@@ -98,6 +98,20 @@ export async function handleCardAction(deps: CardDispatchDeps): Promise<void> {
       return;
     }
     log.info('cardAction', 'cmd', { cmd, scope });
+
+    // 「终止」只认发起人：卡片在群里人人可见，别人点一下就能停掉别人的任务。
+    // owner 与管理员仍可终止他人发起的任务。旧卡片没有 by 字段，按放行处理。
+    if (
+      cmd === 'stop' &&
+      typeof payload.by === 'string' &&
+      payload.by &&
+      operatorId !== payload.by &&
+      !canRunAdminCommand(deps.controls.profileConfig, deps.controls, operatorId).ok
+    ) {
+      log.info('cardAction', 'skip-stop-not-owner', { operator: operatorId.slice(-6) });
+      return;
+    }
+
     const msg = makeFakeMsg(deps.evt, threadId);
 
     const ctx: CommandContext = {
