@@ -407,8 +407,11 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
   // Counter for stdout reconnect escalation; reset on `reconnected`.
   let consecutiveReconnects = 0;
 
+  // 事件活性时间戳：keepalive 靠它发现「状态正常、但事件不再推送」的半死连接
+  let lastEventAt = Date.now();
   channel.on({
     message: async (msg) => {
+      lastEventAt = Date.now();
       await withTrace({ chatId: msg.chatId, msgId: msg.messageId }, () =>
         intakeMessage({
           channel,
@@ -431,6 +434,7 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
       log.info('intake', 'reject', { chatId: evt.chatId, reason: evt.reason });
     },
     cardAction: async (evt) => {
+      lastEventAt = Date.now();
       await withTrace({ chatId: evt.chatId, msgId: evt.messageId }, async () => {
         await handleCardAction({
           channel,
@@ -451,6 +455,7 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
       }).catch((err) => log.fail('cardAction', err));
     },
     comment: async (evt) => {
+      lastEventAt = Date.now();
       await withTrace({ chatId: 'comment' }, async () => {
         await handleCommentMention({
           channel,
@@ -578,7 +583,13 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
   const keepalive = startKeepalive({
     channel,
     domain: probeDomain,
-    forceReconnect: () => controls.restart(),
+    // 事件静默检测：状态报 connected 但长期没事件，就主动重连。
+    // 必须用 SDK 的 forceReconnect（先关旧连接再重建）：走上游的 controls.restart
+    // 会强杀整个进程，WS 来不及发 close 帧，飞书侧留下僵尸连接继续吃事件，
+    // 新进程「连着但收不到消息」——这就是今天反复出现的假死。
+    lastEventAt: () => lastEventAt,
+    forceReconnect: () =>
+      (channel as unknown as { forceReconnect(): Promise<void> }).forceReconnect(),
   });
 
   return {

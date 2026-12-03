@@ -27,6 +27,7 @@ import { readUiSidecar, removeUiSidecar, writeUiSidecar } from '../../ui/sidecar
 import type { UiServerHandle } from '../../ui/types';
 import { Supervisor } from '../../runtime/supervisor';
 import { acquireHostLock } from '../../runtime/host-lock';
+import { startLocalControlListener } from '../../runtime/local-control';
 import { preFlightChecks } from '../preflight';
 import { promptAndStopActiveBridgeMigrationConflict } from './migrate';
 import { stopProcessEntry, type StopProcessEntryResult } from './ps';
@@ -242,9 +243,11 @@ function parkWithShutdown(
   hostLock: { release(): Promise<void> } | undefined,
 ): Promise<void> {
   let shuttingDown = false;
+  let stopControl: (() => void) | undefined;
   const shutdown = async (sig: string): Promise<void> => {
     if (shuttingDown) return;
     shuttingDown = true;
+    stopControl?.();
     console.log(`\n收到 ${sig}，正在关闭...`);
     if (uiServer) {
       await uiServer.close().catch(() => {});
@@ -263,6 +266,15 @@ function parkWithShutdown(
   process.on('exit', () => {
     supervisor.unregisterAllSync();
     cleanupTmpFiles(appPaths.userRegistryFile);
+  });
+
+  stopControl = startLocalControlListener(appPaths, {
+    exit: () => void shutdown('CONTROL'),
+    reconnect: () => {
+      void supervisor.restartProfile(appPaths.profile).catch((err) => {
+        log.fail('control', err, { step: 'reconnect' });
+      });
+    },
   });
 
   return new Promise<void>(() => {});
