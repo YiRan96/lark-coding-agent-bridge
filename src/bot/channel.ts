@@ -358,10 +358,15 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
   // unblock arms a fresh quiet-window timer. Net effect: at most one run per
   // chat in flight, and everything sent during a run merges into the next
   // batch (only flushed once 600ms of silence has passed *after* the run).
-  const pending = new PendingQueue(DEBOUNCE_MS, (scope, batch) => {
+  // 当前正在跑的批次：同发起人在话题里补发新消息时，用它判断「打断谁」。
+  const runningBatchByScope = new Map<string, NormalizedMessage[]>();
+  const pending = new PendingQueue(
+    DEBOUNCE_MS,
+    (scope, batch) => {
     const firstMsg = batch[0];
     if (!firstMsg) return;
     pending.block(scope);
+    runningBatchByScope.set(scope, batch);
     // 追踪上下文带全三个 id：派发出去的子进程靠它们定位群/话题/消息
     void withTrace({ chatId: firstMsg.chatId, threadId: firstMsg.threadId, messageId: firstMsg.messageId }, async () => {
       log.info('flush', 'start', {
@@ -406,11 +411,15 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
       } catch (err) {
         log.fail('flush', err);
       } finally {
+        runningBatchByScope.delete(scope);
         pending.unblock(scope);
         log.info('flush', 'end');
       }
     });
-  });
+    },
+    // 话题内（scope 含冒号）不设静默窗口，追问逐条即时响应。
+    { delayForScope: (scope) => (scope.includes(':') ? 0 : DEBOUNCE_MS) },
+  );
 
   // Counter for stdout reconnect escalation; reset on `reconnected`.
   let consecutiveReconnects = 0;
@@ -429,6 +438,7 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
           workspaces,
           activeRuns,
           pending,
+          runningBatchByScope,
           msg,
           controls,
           chatModeCache,
@@ -717,6 +727,8 @@ interface IntakeDeps {
   workspaces: WorkspaceStore;
   activeRuns: ActiveRuns;
   pending: PendingQueue;
+  /** 正在跑的批次（scope → batch），用于「同发起人补发新消息打断当前任务」。 */
+  runningBatchByScope: Map<string, NormalizedMessage[]>;
   msg: NormalizedMessage;
   controls: Controls;
   chatModeCache: ChatModeCache;
@@ -740,6 +752,7 @@ async function intakeMessage(deps: IntakeDeps): Promise<void> {
     workspaces,
     activeRuns,
     pending,
+    runningBatchByScope,
     msg,
     controls,
     chatModeCache,
@@ -885,6 +898,22 @@ async function intakeMessage(deps: IntakeDeps): Promise<void> {
     const dropped = pending.cancel(scope);
     log.info('intake', 'command', { scope, droppedPending: dropped.length });
     return;
+  }
+
+  // 打断—补充—继续：同一发起人的任务还在跑时，新消息直接打断当前运行并接续。
+  // 下一轮 resume 同一 session，上一轮的执行记录已在转录里，所以不用把旧输入
+  // 重新排队（回灌会让同一批消息被重复执行）。其他人发言不打断，只排队。
+  if (pending.isBlocked(scope) && activeRuns.get(scope)) {
+    const running = runningBatchByScope.get(scope);
+    const runningSender = running?.[running.length - 1]?.senderId;
+    if (runningSender && runningSender === emsg.senderId) {
+      log.info('run', 'interrupt-superseded', {
+        scope,
+        sender: emsg.senderId.slice(-6),
+        runningBatchSize: running?.length ?? 0,
+      });
+      activeRuns.interrupt(scope);
+    }
   }
 
   const size = pending.push(scope, emsg);
@@ -1360,6 +1389,14 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
       }
     : {};
 
+  // 群聊卡片里的纯文本 @名字 不会触发飞书提醒，渲染前按群成员名单补成真实 at。
+  // getChatMembers 有 SDK 缓存，逐帧渲染不会每次都打接口。
+  const resolveMentions = firstMsg.chatType === 'group';
+  const renderCardWithMentions = async (state: RunState): Promise<object> => {
+    const card = renderCard(filterForPrefs(state), cardRenderOptions);
+    return resolveMentions ? resolveMentionsInCard(channel, chatId, card) : card;
+  };
+
   // For non-card modes Claude's output doesn't surface visually until either
   // a first streamed token (markdown mode) or the whole run ends (text mode).
   // Add a "Typing" reaction to the triggering message as an instant ack, but
@@ -1418,6 +1455,7 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
           replyMode,
           sendOpts,
           cardRenderOptions,
+          resolveMentions,
         });
         return;
       }
@@ -1440,7 +1478,7 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
                 producerStarted = true;
                 if (progress.abandoned()) return;
                 cardCtrl = ctrl;
-                await ctrl.update(renderCard(filterForPrefs(latestState), cardRenderOptions));
+                await ctrl.update(await renderCardWithMentions(latestState));
                 await renderDone;
               },
             },
@@ -1459,7 +1497,7 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
           finalTerminal = state.terminal;
           if (shouldOpenProgressStream(filterForPrefs(state))) progress.ensureOpen();
           if (cardCtrl) {
-            await cardCtrl.update(renderCard(filterForPrefs(state), cardRenderOptions));
+            await cardCtrl.update(await renderCardWithMentions(state));
           }
         },
       );
@@ -1474,7 +1512,7 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
             if (renderText(filterForPrefs(state)).trim() === '') return;
             await channel.send(
               chatId,
-              { card: renderCard(filterForPrefs(state), cardRenderOptions) },
+              { card: await renderCardWithMentions(state) },
               sendOpts,
             );
           },
@@ -1493,6 +1531,7 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
           replyMode,
           sendOpts,
           cardRenderOptions,
+          resolveMentions,
         });
       }
     } else if (replyMode === 'markdown') {
@@ -1557,6 +1596,7 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
           replyMode,
           sendOpts,
           cardRenderOptions,
+          resolveMentions,
         });
       }
     } else {
@@ -1582,6 +1622,7 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
         replyMode,
         sendOpts,
         cardRenderOptions,
+        resolveMentions,
       });
     }
   } catch (err) {
@@ -1747,6 +1788,61 @@ async function recallStreamedMessage(
   }
 }
 
+/**
+ * 卡片回复里的纯文本 `@名字` 不会触发飞书提醒——卡片只认 `<at id>` 标签。
+ * 这里按群成员名单把已知名字替换成真实 at；未知名字和后面紧跟文字的保持原样，
+ * 避免把邮箱、代码里的 @ 误伤成提醒。
+ */
+async function resolveMentionsInCard(
+  channel: LarkChannel,
+  chatId: string,
+  card: object,
+): Promise<object> {
+  let members: Array<{ id: string; name?: string }> = [];
+  try {
+    members = await channel.getChatMembers(chatId);
+  } catch (err) {
+    log.warn('outbound', 'mention-roster-failed', { chatId, err: String(err) });
+    return card;
+  }
+  const named = members.filter((m) => m.name && m.id);
+  if (named.length === 0) return card;
+  let resolved = 0;
+  const replace = (text: string): string => {
+    if (!text.includes('@')) return text;
+    let out = text;
+    for (const member of named) {
+      const name = member.name!;
+      // 名字后面必须是空白/标点/结尾：`@黄志韬您好` 这种不能当成 mention。
+      const re = new RegExp(`@${escapeRegExp(name)}(?=[\\s，。！？,.!?;；:：)）\\]]|$)`, 'g');
+      const before = out;
+      // 卡片 markdown 的 at 语法是无引号的 <at id=ou_xxx></at>。
+      out = out.replace(re, `<at id=${member.id}></at>`);
+      if (out !== before) resolved += 1;
+    }
+    return out;
+  };
+  const walk = (value: unknown): unknown => {
+    if (typeof value === 'string') return replace(value);
+    if (Array.isArray(value)) return value.map(walk);
+    if (value && typeof value === 'object') {
+      return Object.fromEntries(
+        Object.entries(value as Record<string, unknown>).map(([key, val]) => [key, walk(val)]),
+      );
+    }
+    return value;
+  };
+  const result = walk(card) as object;
+  if (resolved > 0) {
+    log.info('outbound', 'mention-resolved', { chatId, count: resolved });
+  }
+  return result;
+}
+
+function escapeRegExp(text: string): string {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
 async function sendFinalReply(input: {
   channel: LarkChannel;
   chatId: string;
@@ -1755,8 +1851,13 @@ async function sendFinalReply(input: {
   replyMode: ReturnType<typeof getMessageReplyMode>;
   sendOpts: { replyTo: string; replyInThread?: boolean };
   cardRenderOptions: { signCallback?: (action: string) => string };
+  /** 群聊时把正文里的纯文本 `@名字` 解析成真实 at（飞书不认纯文本 at）。 */
+  resolveMentions?: boolean;
 }): Promise<void> {
   const body = renderText(input.state);
+  const sendOpts = input.resolveMentions
+    ? { ...input.sendOpts, resolveMentionsInText: true }
+    : input.sendOpts;
 
   // Nothing deliverable to send (agent produced no text on a clean finish;
   // error/interrupt/timeout keep `body` non-empty via their notices). Skip
@@ -1767,9 +1868,13 @@ async function sendFinalReply(input: {
   }
 
   if (input.replyMode === 'card') {
+    const card = renderCard(input.state, input.cardRenderOptions);
+    const finalCard = input.resolveMentions
+      ? await resolveMentionsInCard(input.channel, input.chatId, card)
+      : card;
     const result = await input.channel.send(
       input.chatId,
-      { card: renderCard(input.state, input.cardRenderOptions) },
+      { card: finalCard },
       input.sendOpts,
     );
     requireMessageReceipt(result, 'card');
@@ -1779,7 +1884,7 @@ async function sendFinalReply(input: {
       const result = await input.channel.send(
         input.chatId,
         { markdown: body },
-        input.sendOpts,
+        sendOpts,
       );
       requireMessageReceipt(result, 'markdown');
       log.info('outbound', 'sent', outboundLogFields(input, 'markdown', body, result));
@@ -1788,7 +1893,7 @@ async function sendFinalReply(input: {
     const result = await input.channel.send(
       input.chatId,
       { markdown: body },
-      input.sendOpts,
+      sendOpts,
     );
     requireMessageReceipt(result, 'text');
     log.info('outbound', 'sent', outboundLogFields(input, 'text', body, result));

@@ -24,11 +24,22 @@ export class PendingQueue {
   private readonly map = new Map<string, PendingEntry>();
   private readonly blocked = new Set<string>();
   private readonly delayMs: number;
+  private readonly delayForScope: (scope: string) => number;
   private readonly onFlush: FlushHandler;
 
-  constructor(delayMs: number, onFlush: FlushHandler) {
+  constructor(
+    delayMs: number,
+    onFlush: FlushHandler,
+    opts?: { delayForScope?: (scope: string) => number },
+  ) {
     this.delayMs = delayMs;
+    this.delayForScope = opts?.delayForScope ?? (() => delayMs);
     this.onFlush = onFlush;
+  }
+
+  /** True while a run is active on this scope; pushed messages accumulate without flushing. */
+  isBlocked(scope: string): boolean {
+    return this.blocked.has(scope);
   }
 
   push(scope: string, msg: NormalizedMessage): number {
@@ -86,7 +97,8 @@ export class PendingQueue {
   }
 
   private armTimer(scope: string): NodeJS.Timeout {
-    return setTimeout(() => this.flush(scope), this.delayMs);
+    // 话题内不做静默合批：连续追问应该逐条即时响应，而不是等一个静默窗口。
+    return setTimeout(() => this.flush(scope), this.delayForScope(scope));
   }
 
   private flush(scope: string): void {

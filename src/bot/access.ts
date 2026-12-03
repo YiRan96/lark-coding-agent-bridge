@@ -1,4 +1,5 @@
-import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
+import { writeFileAtomicSync } from '../platform/atomic-write';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { log } from '../core/logger';
@@ -69,7 +70,7 @@ export function readAccess(): AccessFile {
     const imported = importLegacy();
     if (!imported) return { members: {} };
     try {
-      writeFileSync(file, `${JSON.stringify(imported, null, 2)}\n`, 'utf8');
+      writeFileAtomicSync(file, `${JSON.stringify(imported, null, 2)}\n`);
       log.info('access', 'imported-legacy', { members: Object.keys(imported.members ?? {}).length });
     } catch (err) {
       // 写不进去也照样生效：这一轮用的是内存里的导入结果，下次再试
@@ -96,7 +97,7 @@ export function memberOf(openId: string): TeamMember | null {
 }
 
 function writeAccess(data: AccessFile): void {
-  writeFileSync(accessFile(), `${JSON.stringify(data, null, 2)}\n`, 'utf8');
+  writeFileAtomicSync(accessFile(), `${JSON.stringify(data, null, 2)}\n`);
 }
 
 /**

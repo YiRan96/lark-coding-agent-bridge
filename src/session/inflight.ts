@@ -1,5 +1,6 @@
-import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { log } from '../core/logger';
+import { writeFileAtomicSync } from '../platform/atomic-write';
 
 /**
  * 正在执行的 run 的落盘快照。
@@ -68,7 +69,7 @@ export class InflightStore {
 
   private flush(): void {
     try {
-      writeFileSync(this.file, JSON.stringify({ entries: this.entries }, null, 2), 'utf8');
+      writeFileAtomicSync(this.file, JSON.stringify({ entries: this.entries }, null, 2));
     } catch (err) {
       // 快照只用于重启后的提示，写失败不能影响 run 本身。
       log.warn('inflight', 'write-failed', { err: String(err) });

@@ -1,4 +1,5 @@
 import { randomBytes } from 'node:crypto';
+import { mkdirSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { chmod, mkdir, open, rm } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
 import { promisify } from 'node:util';
@@ -71,6 +72,35 @@ async function renameWithRetry(
     }
   }
   throw lastErr;
+}
+
+/**
+ * 同步版原子写，供事件回调里的小状态文件使用（不能 await 的路径）。
+ * 先写同目录临时文件再 rename：崩溃/断电时目标文件要么是旧内容，要么是新内容，
+ * 不会出现半截 JSON。
+ */
+export function writeFileAtomicSync(
+  path: string,
+  data: string | Buffer,
+  opts: { mode?: number } = {},
+): void {
+  const dir = dirname(path);
+  mkdirSync(dir, { recursive: true });
+  const tmp = join(
+    dir,
+    `.${basename(path)}.tmp-${process.pid}-${Date.now()}-${randomBytes(3).toString('hex')}`,
+  );
+  try {
+    writeFileSync(tmp, data, { mode: opts.mode ?? 0o600 });
+    renameSync(tmp, path);
+  } catch (err) {
+    try {
+      unlinkSync(tmp);
+    } catch {
+      /* 临时文件可能已被清理 */
+    }
+    throw err;
+  }
 }
 
 export function isTransientRenameError(err: unknown): boolean {
