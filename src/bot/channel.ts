@@ -1259,17 +1259,6 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
     replyTo: lastMsg.messageId,
     ...(wantThread ? { replyInThread: true } : {}),
   };
-  // 群顶层新开话题时，在顶层留一句交接提示：否则用户只看到一条「已收到」，
-  // 不知道真正的回复去了话题里。
-  if (wantThread && !lastMsg.threadId) {
-    void channel
-      .send(chatId, { text: '这条任务已转到话题继续，回复会出现在话题里。' }, {
-        replyTo: lastMsg.messageId,
-      })
-      .catch((err) =>
-        log.warn('flush', 'topic-handoff-notice-failed', { scope, err: String(err) }),
-      );
-  }
   log.info('flush', 'reply-target', {
     scope,
     mode,
