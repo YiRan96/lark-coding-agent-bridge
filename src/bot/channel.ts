@@ -110,29 +110,47 @@ interface DangerRule {
   unless?: RegExp;
 }
 
+// 查询/排查语境，以及「不要发版」这类否定指令：说明用户在问原因或明确禁止
+// 动作，不是请求执行。漏掉它们会把「发版后为什么没通知」误判成发版审批。
+const DANGER_QUERY_OR_NEGATION =
+  /怎么|如何|为什么|为何|什么时候|流程|规范|文档|记录|历史|上次|吗|多久|排查|检查|查一下|定位|原因|(?:不要|不用|无需|别|勿|禁止|不需要)[^。！？!?；;\n]{0,10}(?:发版|上线|部署|发布|重启|回滚)/;
+
+// 不可逆动作的判据要更窄：只放过明确疑问/否定，不放过「检查」这类可能出现在
+// 复合指令里的词（「检查完并删除」不能被当成查询）。
+const DANGER_NEGATION_OR_QUESTION =
+  /怎么|如何|为什么|为何|吗|(?:不要|不用|无需|别|勿|禁止|不需要)[^。！？!?；;\n]{0,10}(?:删除|删掉|清空|删库|强推|重置|改权限|加管理员|提权|迁移)/;
+
 const DANGER_RULES: DangerRule[] = [
   {
     label: '删除数据',
     re: /删除(?!行|字段|操作|功能|逻辑|按钮|规则|需求|线)|删掉|清空|drop\s|truncate|delete\s+from|rm\s+-rf|删库/i,
     tier: 'gate',
+    unless: DANGER_NEGATION_OR_QUESTION,
   },
-  { label: '数据库迁移', re: /(?:执行|跑|做)(?:一下)?(?:数据库)?迁移|update\s+database/i, tier: 'gate' },
+  {
+    label: '数据库迁移',
+    re: /(?:执行|跑|做)(?:一下)?(?:数据库)?迁移|update\s+database/i,
+    tier: 'gate',
+    unless: DANGER_NEGATION_OR_QUESTION,
+  },
   {
     label: '强制推送/重置分支',
     re: /force\s*push|push\s+-f|--force|reset\s+--hard|重置分支|强推|强制推送/i,
     tier: 'gate',
+    unless: DANGER_NEGATION_OR_QUESTION,
   },
   {
     label: '正式环境发版',
     re: /(?:正式|生产|prod)[^。！？!?；;，,\n]{0,12}(?:发版|上线|部署|发布)|(?:发版|上线|部署|发布)[^。！？!?；;，,\n]{0,12}(?:正式|生产|prod)|(?:发|推|上)[^。！？!?；;，,\n]{0,6}(?:正式|生产|prod)|deploy.*prod/i,
     tier: 'gate',
+    unless: DANGER_QUERY_OR_NEGATION,
   },
   {
     label: '发布上线',
     re: /发版|上线|部署|发布|回滚/i,
     tier: 'gate',
     tierInTest: 'confirm',
-    unless: /怎么|如何|什么时候|流程|规范|文档|记录|历史|上次|吗|多久/,
+    unless: DANGER_QUERY_OR_NEGATION,
   },
   {
     label: '服务操作',
@@ -141,9 +159,14 @@ const DANGER_RULES: DangerRule[] = [
     tierInTest: 'confirm',
     // 「重启后 / 已经重启过 / 重启完了」是在描述状态，不是要执行动作。
     // 不排掉的话，聊一句「bridge 重启后还是老样子」就会被拦下来等审批。
-    unless: /重启(?:后|过|了|完|之后)|已重启|刚重启|重启的/,
+    unless: /重启(?:后|过|了|完|之后)|已重启|刚重启|重启的|怎么|如何|为什么|为何|排查|检查|查一下|定位|原因/,
   },
-  { label: '密钥/权限变更', re: /新建密钥|轮换密钥|改权限|加管理员|提权/i, tier: 'gate' },
+  {
+    label: '密钥/权限变更',
+    re: /新建密钥|轮换密钥|改权限|加管理员|提权/i,
+    tier: 'gate',
+    unless: DANGER_NEGATION_OR_QUESTION,
+  },
   { label: '花钱', re: /付费|充值|付款|花钱|购买|下单/i, tier: 'confirm' },
 ];
 
