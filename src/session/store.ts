@@ -1,3 +1,4 @@
+import { readFileSync, statSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { paths } from '../config/paths';
 import { log } from '../core/logger';
@@ -18,10 +19,40 @@ export interface SessionEntry {
 
 type SessionMap = Record<string, SessionEntry>;
 
+/** 把磁盘上的原始 JSON 收敛成内存结构（load 与热重载共用）。 */
+function normalizeSessionMap(raw: Record<string, Partial<SessionEntry>>): SessionMap {
+  const next: SessionMap = {};
+  for (const [chatId, entry] of Object.entries(raw)) {
+    if (!entry || typeof entry.updatedAt !== 'number') continue;
+    // Drop entries without a `cwd`/`sessionId` pair *unless* there's
+    // some other persisted state worth keeping (e.g. an idle-timeout
+    // override). Resuming a session whose cwd we don't know about
+    // would hang claude on a missing jsonl, so resume keys still need
+    // the full pair; but a bare timeout override is fine on its own.
+    const sessionId = typeof entry.sessionId === 'string' ? entry.sessionId : undefined;
+    const cwd = typeof entry.cwd === 'string' ? entry.cwd : undefined;
+    const idleTimeoutMinutes =
+      typeof entry.idleTimeoutMinutes === 'number' ? entry.idleTimeoutMinutes : undefined;
+    const hasSession = sessionId !== undefined && cwd !== undefined;
+    if (!hasSession && idleTimeoutMinutes === undefined) continue;
+    next[chatId] = {
+      ...(sessionId !== undefined ? { sessionId } : {}),
+      ...(cwd !== undefined ? { cwd } : {}),
+      updatedAt: entry.updatedAt,
+      ...(idleTimeoutMinutes !== undefined ? { idleTimeoutMinutes } : {}),
+    };
+  }
+  return next;
+}
+
 export class SessionStore {
   private data: SessionMap = {};
   private saving: Promise<void> = Promise.resolve();
   private readonly path: string;
+  /** 上次读到/写到的文件 mtime，用于判断磁盘上的文件有没有被别人改过。 */
+  private mtimeMs = 0;
+  /** 本进程最后一次落盘时间；5 秒内的读取跳过热重载，避免自我覆盖。 */
+  private lastLocalWriteAt = 0;
 
   constructor(path: string = paths.sessionsFile) {
     this.path = path;
@@ -30,31 +61,38 @@ export class SessionStore {
   async load(): Promise<void> {
     try {
       const text = await readFile(this.path, 'utf8');
-      const raw = JSON.parse(text) as Record<string, Partial<SessionEntry>>;
-      this.data = {};
-      for (const [chatId, entry] of Object.entries(raw)) {
-        if (!entry || typeof entry.updatedAt !== 'number') continue;
-        // Drop entries without a `cwd`/`sessionId` pair *unless* there's
-        // some other persisted state worth keeping (e.g. an idle-timeout
-        // override). Resuming a session whose cwd we don't know about
-        // would hang claude on a missing jsonl, so resume keys still need
-        // the full pair; but a bare timeout override is fine on its own.
-        const sessionId = typeof entry.sessionId === 'string' ? entry.sessionId : undefined;
-        const cwd = typeof entry.cwd === 'string' ? entry.cwd : undefined;
-        const idleTimeoutMinutes =
-          typeof entry.idleTimeoutMinutes === 'number' ? entry.idleTimeoutMinutes : undefined;
-        const hasSession = sessionId !== undefined && cwd !== undefined;
-        if (!hasSession && idleTimeoutMinutes === undefined) continue;
-        this.data[chatId] = {
-          ...(sessionId !== undefined ? { sessionId } : {}),
-          ...(cwd !== undefined ? { cwd } : {}),
-          updatedAt: entry.updatedAt,
-          ...(idleTimeoutMinutes !== undefined ? { idleTimeoutMinutes } : {}),
-        };
-      }
+      this.data = normalizeSessionMap(JSON.parse(text) as Record<string, Partial<SessionEntry>>);
+      this.mtimeMs = statSync(this.path).mtimeMs;
     } catch (err) {
       if ((err as NodeJS.ErrnoException).code === 'ENOENT') return;
       throw err;
+    }
+  }
+
+  /**
+   * 外部改了 sessions.json（手工编辑、别的进程写入）时重新加载。
+   * 用同步 IO —— 调用点是同步读方法，不能 await。
+   * 自己刚写完的 5 秒内跳过，避免把内存里的新值盖回旧文件内容。
+   */
+  reloadIfChanged(): void {
+    if (Date.now() - this.lastLocalWriteAt < 5000) return;
+    let mtimeMs: number;
+    try {
+      mtimeMs = statSync(this.path).mtimeMs;
+    } catch {
+      return;
+    }
+    if (mtimeMs === this.mtimeMs) return;
+    try {
+      const raw = JSON.parse(readFileSync(this.path, 'utf8')) as Record<
+        string,
+        Partial<SessionEntry>
+      >;
+      this.data = normalizeSessionMap(raw);
+      this.mtimeMs = mtimeMs;
+      log.info('session', 'store-reloaded', { entries: Object.keys(this.data).length });
+    } catch {
+      // 写了一半或格式坏了：保持内存原样，等下一次改动再试
     }
   }
 
@@ -64,6 +102,7 @@ export class SessionStore {
    * them from a different working directory.
    */
   resumeFor(chatId: string, cwd: string): string | undefined {
+    this.reloadIfChanged();
     const entry = this.data[chatId];
     if (!entry) return undefined;
     if (entry.cwd !== cwd) return undefined;
@@ -71,6 +110,7 @@ export class SessionStore {
   }
 
   getRaw(chatId: string): SessionEntry | undefined {
+    this.reloadIfChanged();
     return this.data[chatId];
   }
 
@@ -105,6 +145,7 @@ export class SessionStore {
 
   /** Per-scope idle-timeout override. `undefined` means no override set. */
   getIdleTimeoutMinutes(chatId: string): number | undefined {
+    this.reloadIfChanged();
     return this.data[chatId]?.idleTimeoutMinutes;
   }
 
@@ -135,11 +176,17 @@ export class SessionStore {
   }
 
   private schedulePersist(): void {
+    this.lastLocalWriteAt = Date.now();
     this.saving = this.saving
       .then(async () => {
         await writeFileAtomic(this.path, `${JSON.stringify(this.data, null, 2)}\n`, {
           mode: 0o600,
         });
+        try {
+          this.mtimeMs = statSync(this.path).mtimeMs;
+        } catch {
+          // 文件刚被删或权限异常：交给下一次 reloadIfChanged 判断
+        }
       })
       .catch((err: unknown) => {
         log.fail('session', err, { step: 'persist' });
