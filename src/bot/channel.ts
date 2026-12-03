@@ -68,8 +68,10 @@ import { startKeepalive } from './keepalive';
 import { PendingQueue } from './pending-queue';
 import { ProcessPool } from './process-pool';
 import {
+  fetchGroupContext,
   fetchQuotedContext,
   fetchTopicContext,
+  limitContextChars,
   recordTopicBuffer,
   takeTopicBuffer,
   type QuotedContext,
@@ -1029,10 +1031,12 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
         count: topicContext.length,
       });
     } else {
-      topicContext = await fetchTopicContext(channel, threadId, {
-        maxMessages: 40,
-        excludeIds: exclude,
-      });
+      topicContext = limitContextChars(
+        await fetchTopicContext(channel, threadId, {
+          maxMessages: 40,
+          excludeIds: exclude,
+        }),
+      );
       if (topicContext.length > 0) {
         log.info('topic', 'context-fetched', {
           scope,
@@ -1040,6 +1044,25 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
           count: topicContext.length,
         });
       }
+    }
+
+    // 建话题回溯：话题是独立会话，拿不到群顶层的前几轮。补发起人最近 3 分钟
+    // 在群里说过的话，让「群顶层问答 → 回复进话题 → 话题内追问」这条链路不断层。
+    const existing = new Set(topicContext.map((item) => item.messageId));
+    const groupBackfill = (
+      await fetchGroupContext(channel, chatId, firstMsg.senderId, {
+        maxMessages: 20,
+        windowMs: 3 * 60_000,
+        excludeIds: new Set([...exclude, ...existing]),
+      })
+    ).filter((item) => !existing.has(item.messageId));
+    if (groupBackfill.length > 0) {
+      topicContext = limitContextChars([...groupBackfill, ...topicContext]);
+      log.info('topic', 'context-from-group', {
+        scope,
+        chatId,
+        count: groupBackfill.length,
+      });
     }
   }
 

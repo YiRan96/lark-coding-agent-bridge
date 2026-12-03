@@ -177,6 +177,72 @@ async function normalizeItemToQuoted(
  * they aren't duplicated. Capped at `maxMessages` (keeps the most recent when
  * the topic is longer). Returns `[]` on any error — context is best-effort.
  */
+/**
+ * 建话题回溯：话题首轮没有历史时，把发起人最近在群顶层说过的话补进来。
+ *
+ * 「群顶层一问一答 → 回复进话题 → 在话题里继续追问」这条链路里，话题是独立
+ * 会话（scope=chatId:threadId），拿不到群顶层那段的 session 历史。这里按
+ * 「同发起人 + 时间窗口 + 条数上限」回溯，避免把群里其他人的闲聊带进 prompt。
+ */
+export async function fetchGroupContext(
+  channel: LarkChannel,
+  chatId: string,
+  senderId: string,
+  opts: { maxMessages: number; windowMs: number; excludeIds?: Set<string> },
+): Promise<QuotedContext[]> {
+  const cutoff = Date.now() - opts.windowMs;
+  let items: ApiMessageItem[] = [];
+  try {
+    const res = await channel.rawClient.im.v1.message.list({
+      params: {
+        container_id_type: 'chat',
+        container_id: chatId,
+        sort_type: 'ByCreateTimeDesc',
+        page_size: 50,
+      },
+    });
+    const data = (res as { data?: { items?: ApiMessageItem[]; messages?: ApiMessageItem[] } }).data;
+    items = data?.items ?? data?.messages ?? [];
+  } catch (err) {
+    log.warn('topic', 'group-context-fetch-failed', {
+      chatId,
+      err: err instanceof Error ? err.message : String(err),
+    });
+    return [];
+  }
+
+  const exclude = opts.excludeIds ?? new Set<string>();
+  const relevant = items
+    .filter((m) => {
+      if (!m.message_id || exclude.has(m.message_id)) return false;
+      if ((m as { deleted?: boolean }).deleted) return false;
+      if (m.sender?.id !== senderId) return false;
+      const created = Number(m.create_time);
+      return Number.isFinite(created) && created >= cutoff;
+    })
+    .slice(0, opts.maxMessages)
+    .reverse();
+
+  log.info('topic', 'group-context-scan', {
+    chatId,
+    total: items.length,
+    matched: relevant.length,
+    senderSample: items[0]?.sender?.id ?? '',
+    createSample: items[0]?.create_time ?? '',
+    cutoff,
+  });
+
+  const out: QuotedContext[] = [];
+  for (const item of relevant) {
+    const quoted = await normalizeItemToQuoted(channel, item, async (mid) => {
+      const source = mid === item.message_id ? [item] : await fetchSubTreeItems(channel, mid);
+      return source.map(preExpandInteractive);
+    });
+    if (quoted) out.push(quoted);
+  }
+  return out;
+}
+
 export async function fetchTopicContext(
   channel: LarkChannel,
   threadId: string,
@@ -285,6 +351,8 @@ export function renderQuotedBlock(quotes: QuotedContext[]): string {
  */
 const TOPIC_BUFFER_MAX = 100;
 const TOPIC_CONTEXT_MAX = 40;
+/** 注入话题上下文的字符预算。条数之外再设一道字数上限，避免几条长消息把 prompt 撑爆。 */
+const TOPIC_CONTEXT_MAX_CHARS = 12_000;
 
 const topicBufferByScope = new Map<string, QuotedContext[]>();
 
@@ -314,5 +382,31 @@ export function recordTopicBuffer(scope: string, msg: NormalizedMessage, botOpen
 export function takeTopicBuffer(scope: string, excludeIds: Set<string>): QuotedContext[] {
   const list = topicBufferByScope.get(scope);
   if (!list || list.length === 0) return [];
-  return list.filter((item) => !excludeIds.has(item.messageId)).slice(-TOPIC_CONTEXT_MAX);
+  // 消费即清空：这批消息只在新会话建立时注入一次；留在缓存里会在首轮失败重试
+  // 时重复注入，把同一段内容反复塞进 prompt。
+  topicBufferByScope.delete(scope);
+  return limitContextChars(
+    list.filter((item) => !excludeIds.has(item.messageId)).slice(-TOPIC_CONTEXT_MAX),
+  );
+}
+
+/**
+ * 按字符预算保留最近的条目。单条自身超过预算时仍然保留，
+ * 否则一条长消息就能把整段上下文挤空。
+ */
+export function limitContextChars(
+  items: QuotedContext[],
+  maxChars = TOPIC_CONTEXT_MAX_CHARS,
+): QuotedContext[] {
+  if (items.length === 0) return items;
+  const kept: QuotedContext[] = [];
+  let used = 0;
+  for (let i = items.length - 1; i >= 0; i -= 1) {
+    const item = items[i]!;
+    const len = item.content.length;
+    if (kept.length > 0 && used + len > maxChars) break;
+    kept.push(item);
+    used += len;
+  }
+  return kept.reverse();
 }
