@@ -56,6 +56,7 @@ import type { ScopeContext } from '../policy/run-policy';
 import { createOwnerRefreshController } from '../policy/owner';
 import { RunExecutor } from '../runtime/run-executor';
 import type { SessionCatalog } from '../session/catalog';
+import { InflightStore, type InflightEntry } from '../session/inflight';
 import type { SessionStore } from '../session/store';
 import type { WorkspaceStore } from '../workspace/store';
 import { ActiveRuns, type RunHandle } from './active-runs';
@@ -252,12 +253,16 @@ export interface StartChannelDeps {
   sessionCatalog?: SessionCatalog;
   workspaces: WorkspaceStore;
   controls: Controls;
-  appPaths?: Pick<AppPaths, 'secretsFile' | 'keystoreSaltFile' | 'mediaDir'>;
+  appPaths?: Pick<AppPaths, 'secretsFile' | 'keystoreSaltFile' | 'mediaDir' | 'profileDir'>;
 }
 
 export async function startChannel(deps: StartChannelDeps): Promise<BridgeChannel> {
   const { cfg, agent, sessions, sessionCatalog, workspaces, controls } = deps;
   const activeRuns = new ActiveRuns();
+  // 正在跑的 run 落盘快照：进程被重启/杀掉后，下次启动据此提示用户哪一轮被中断。
+  const inflight = deps.appPaths?.profileDir
+    ? new InflightStore(join(deps.appPaths.profileDir, 'inflight.json'))
+    : undefined;
   // ChatModeCache stays per-bridge-instance — invalidated on restart along
   // with everything else. Topic-mode chats only need one chat.get() call ever.
   const chatModeCache = new ChatModeCache();
@@ -394,6 +399,7 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
           lastRunModelByScope,
           scope,
           mode,
+          inflight,
         });
       } catch (err) {
         log.fail('flush', err);
@@ -572,6 +578,10 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
     procId: controls.processId,
   });
   console.log('正在监听消息。按 Ctrl+C 退出。\n');
+
+  // 连接建立后再通知，避免启动阶段的发送失败。takeAll 读取即清空：
+  // 提示只发一次，失败也不在下次启动重复刷屏。
+  if (inflight) void notifyInterruptedRuns(channel, inflight.takeAll());
 
   // App-level keepalive: 15s probe + wake-up detection + HTTP reachability.
   // Defense-in-depth — the SDK's pingTimeout watchdog handles half-dead WS,
@@ -879,6 +889,41 @@ async function intakeMessage(deps: IntakeDeps): Promise<void> {
   log.info('intake', 'queued', { scope, queueSize: size, debounceMs: DEBOUNCE_MS });
 }
 
+/**
+ * 把上一次进程留下的中断快照通知回原会话。
+ * 优先挂在原消息下；原消息已撤回（230011）时退化为普通消息，避免整条提示丢失。
+ */
+async function notifyInterruptedRuns(
+  channel: LarkChannel,
+  entries: InflightEntry[],
+): Promise<void> {
+  for (const entry of entries) {
+    const preview = entry.promptPreview.replace(/\s+/g, ' ').slice(0, 80);
+    const body =
+      `⚠️ 上一次任务在 bridge 重启时被中断：${preview}\n` +
+      '如需继续，请重新发送消息或补一句「继续」。';
+    try {
+      await channel.send(entry.chatId, { markdown: body }, {
+        replyTo: entry.messageId,
+        ...(entry.threadId ? { replyInThread: true } : {}),
+      });
+    } catch (err) {
+      log.warn('inflight', 'notify-reply-failed', {
+        scope: entry.scopeId,
+        err: String(err),
+      });
+      try {
+        await channel.send(entry.chatId, { markdown: body });
+      } catch (fallbackErr) {
+        log.warn('inflight', 'notify-failed', {
+          scope: entry.scopeId,
+          err: String(fallbackErr),
+        });
+      }
+    }
+  }
+}
+
 interface RunBatchDeps {
   channel: LarkChannel;
   executor: RunExecutor;
@@ -894,6 +939,7 @@ interface RunBatchDeps {
   lastRunModelByScope: Map<string, string>;
   scope: string;
   mode: ChatMode;
+  inflight?: InflightStore;
 }
 
 async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
@@ -912,6 +958,7 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
     lastRunModelByScope,
     scope,
     mode,
+    inflight,
   } = deps;
   if (batch.length === 0) return;
   const firstMsg = batch[0];
@@ -1206,6 +1253,15 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
 
   const { execution, cwdRealpath: cwd } = flow;
   activePolicyFingerprints.set(scope, flow.policy.policyFingerprint);
+  // 从这一刻起 run 真正开始；进程若在跑完前消失，下个进程会把这条提示回原会话。
+  inflight?.start({
+    scopeId: scope,
+    chatId,
+    ...(threadId ? { threadId } : {}),
+    messageId: lastMsg.messageId,
+    promptPreview: firstText.slice(0, 200),
+    startedAt: new Date().toISOString(),
+  });
   const handle = execution.handle;
   const eventStream = execution.subscribe();
   if (flow.resumeFrom) {
@@ -1224,6 +1280,7 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
     });
     if (evt.type === 'system' && evt.sessionId) {
       log.info('session', 'set', { sessionId: evt.sessionId });
+      inflight?.setSession(scope, evt.sessionId);
     }
     // Ground truth for "which model is actually running": claude reports the
     // model it loaded in its init event. Logging requested-vs-actual reveals
@@ -1509,6 +1566,9 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
   } finally {
     activePolicyFingerprints.delete(scope);
     markTaskDone(scope);
+    // 被 /stop、重连或进程关闭打断的 run 保留快照：下个进程要通知用户这一轮没跑完。
+    // 用 string 比较：TS 的控制流收窄在这里只看到初始化值 'done'。
+    if ((finalTerminal as string) !== 'interrupted') inflight?.done(scope);
     scheduleWorkingReactionCleanup(channel, lastMsg.messageId, reactionPromise, finalTerminal);
   }
 }

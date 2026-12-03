@@ -1,5 +1,7 @@
 import dns from 'node:dns';
+import { writeFileSync } from 'node:fs';
 import os from 'node:os';
+import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import pkg from '../../../package.json';
 import { ClaudeAdapter } from '../../agent/claude/adapter';
@@ -256,6 +258,13 @@ function parkWithShutdown(
     await supervisor.shutdown();
     if (hostLock) await hostLock.release().catch(() => {});
     await flushTelemetry();
+    // 给守护留一个「这次是正常退出」的标记：WS 已关闭、锁已释放，可以立即重启；
+    // 没有标记（崩溃/强杀）时守护会等 60 秒，让飞书服务端回收僵尸连接。
+    try {
+      writeFileSync(join(appPaths.profileDir, '.graceful-exit'), new Date().toISOString(), 'utf8');
+    } catch {
+      /* 标记只影响守护的重启延迟，写失败按崩溃处理 */
+    }
     process.exit(0);
   };
   process.on('SIGINT', () => void shutdown('SIGINT'));
