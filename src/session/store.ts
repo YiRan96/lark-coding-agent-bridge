@@ -129,7 +129,19 @@ export class SessionStore {
     this.schedulePersist();
   }
 
+  /**
+   * 会话代次：/new 或清空会话时递增。正在跑的 run 在启动时捕获代次，收到
+   * system 事件写回前比对——否则旧任务收尾会把旧 sessionId 写回刚重置的会话，
+   * 下一轮 resume 到旧上下文。
+   */
+  private readonly generations = new Map<string, number>();
+
+  generationOf(chatId: string): number {
+    return this.generations.get(chatId) ?? 0;
+  }
+
   clear(chatId: string): void {
+    this.generations.set(chatId, this.generationOf(chatId) + 1);
     const prev = this.data[chatId];
     if (!prev) return;
     if (prev.idleTimeoutMinutes !== undefined) {

@@ -1,6 +1,7 @@
 import { maskEmails } from './mask-email';
 import type { Block, RunState, ToolEntry } from './run-state';
 import { toolHeaderText } from './tool-render';
+import { MAX_TEXT_BYTES, truncateByBytes } from './truncate';
 
 /**
  * 进度提示（⏳ / 「还在跑」）留在正文开头会把会话列表的预览占住：
@@ -81,7 +82,8 @@ export function renderText(state: RunState): string {
   // Strip raw emails so the Feishu tenant audit doesn't reject the message
   // (see mask-email.ts). Never removes content, so emptiness checks upstream
   // still behave.
-  return maskEmails(parts.join('\n\n'));
+  // 超长回复按字节预算截断：飞书对单条消息有硬上限，超限会直接发送失败。
+  return truncateByBytes(maskEmails(parts.join('\n\n')), MAX_TEXT_BYTES).text;
 }
 
 function renderBlock(block: Block): string {

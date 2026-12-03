@@ -20,6 +20,7 @@ import { handleCardAction } from '../card/dispatcher';
 import { CallbackAuth } from '../card/callback-auth';
 import { CallbackNonceStore } from '../card/callback-store';
 import { renderCard } from '../card/run-renderer';
+import { MAX_CARD_BLOCK_BYTES, MAX_CARD_FINAL_BYTES, truncateByBytes } from '../card/truncate';
 import {
   finalizeIfRunning,
   initialState,
@@ -1235,6 +1236,17 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
     replyTo: lastMsg.messageId,
     ...(wantThread ? { replyInThread: true } : {}),
   };
+  // 群顶层新开话题时，在顶层留一句交接提示：否则用户只看到一条「已收到」，
+  // 不知道真正的回复去了话题里。
+  if (wantThread && !lastMsg.threadId) {
+    void channel
+      .send(chatId, { text: '这条任务已转到话题继续，回复会出现在话题里。' }, {
+        replyTo: lastMsg.messageId,
+      })
+      .catch((err) =>
+        log.warn('flush', 'topic-handoff-notice-failed', { scope, err: String(err) }),
+      );
+  }
   log.info('flush', 'reply-target', {
     scope,
     mode,
@@ -1321,7 +1333,18 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
   } else {
     log.info('session', 'fresh', { cwd });
   }
+  // 捕获本轮的会话代次：run 期间用户可能 /new 重置会话，旧任务的迟到 system
+  // 事件不能再把旧 sessionId 写回去，否则下一轮会 resume 到被丢弃的上下文。
+  const runGeneration = sessions.generationOf(scope);
   const recordSession = (evt: AgentEvent): void => {
+    if (sessions.generationOf(scope) !== runGeneration) {
+      log.info('session', 'stale-write-skipped', {
+        scope,
+        runGeneration,
+        currentGeneration: sessions.generationOf(scope),
+      });
+      return;
+    }
     recordRunSessionEvent({
       scopeId: scope,
       sessions,
@@ -1393,7 +1416,7 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
   // getChatMembers 有 SDK 缓存，逐帧渲染不会每次都打接口。
   const resolveMentions = firstMsg.chatType === 'group';
   const renderCardWithMentions = async (state: RunState): Promise<object> => {
-    const card = renderCard(filterForPrefs(state), cardRenderOptions);
+    const card = renderCard(clampStateForReply(filterForPrefs(state)), cardRenderOptions);
     return resolveMentions ? resolveMentionsInCard(channel, chatId, card) : card;
   };
 
@@ -1843,6 +1866,22 @@ function escapeRegExp(text: string): string {
   return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
+/**
+ * 卡片也有大小上限。按最终正文与文本块的字节预算先做截断，避免渲染出一张
+ * 发不出去的卡；截断处有明确标注，用户知道内容不完整。
+ */
+function clampStateForReply(state: RunState): RunState {
+  const finalText = state.finalText
+    ? truncateByBytes(state.finalText, MAX_CARD_FINAL_BYTES).text
+    : state.finalText;
+  const blocks = state.blocks.map((block) =>
+    block.kind === 'text'
+      ? { ...block, content: truncateByBytes(block.content, MAX_CARD_BLOCK_BYTES).text }
+      : block,
+  );
+  return { ...state, finalText, blocks };
+}
+
 async function sendFinalReply(input: {
   channel: LarkChannel;
   chatId: string;
@@ -1868,7 +1907,7 @@ async function sendFinalReply(input: {
   }
 
   if (input.replyMode === 'card') {
-    const card = renderCard(input.state, input.cardRenderOptions);
+    const card = renderCard(clampStateForReply(input.state), input.cardRenderOptions);
     const finalCard = input.resolveMentions
       ? await resolveMentionsInCard(input.channel, input.chatId, card)
       : card;
