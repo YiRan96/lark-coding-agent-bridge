@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
-import { open, rename, mkdir } from 'node:fs/promises';
+import { access, open, rename, mkdir, writeFile } from 'node:fs/promises';
+import * as lockfile from 'proper-lockfile';
 import { dirname } from 'node:path';
 import { paths } from '../config/paths';
 import { log } from '../core/logger';
@@ -276,20 +277,42 @@ export class SessionCatalog {
 
   private async persist(): Promise<void> {
     await mkdir(dirname(this.path), { recursive: true });
-    this.mergeExternalChanges();
-    const tmp = `${this.path}.${process.pid}.${Date.now()}.${randomUUID()}.tmp`;
-    // 注意不能用 entries()：它会先 reloadIfChanged()，把刚改的内存状态冲掉
-    const payload = `${JSON.stringify([...this.data.values()].map((e) => ({ ...e })), null, 2)}\n`;
-    const fh = await open(tmp, 'w', 0o600);
+    // 目标文件不存在时 proper-lockfile 无法加锁；先落一个合法的空数组，
+    // 万一进程崩在这里，下次 load 也不会因为格式坏而清空数据。
     try {
-      await fh.writeFile(payload, 'utf8');
-      await fh.sync();
-    } finally {
-      await fh.close();
+      await access(this.path);
+    } catch {
+      await writeFile(this.path, '[]\n', { mode: 0o600 });
     }
-    await rename(tmp, this.path);
-    // 写后盖指纹，精确等于自己写出去的字节——下次 reload 才不会把自己的写入当成外部改动
-    this.lastHash = SessionCatalog.hashOf(payload);
+
+    // 与接管脚本（tools/hooks/handoff.mjs）共用 `${catalog}.lock` 目录锁。
+    // 不加锁的话，「读磁盘 → 合并 → rename 覆盖」这几毫秒里外部正好改了 sessionId，
+    // 这次接管就被写回覆盖掉——窗口很小但真实存在，加锁直接归零。
+    const release = await lockfile.lock(this.path, {
+      realpath: false,
+      stale: 30_000,
+      update: 10_000,
+      retries: { retries: 8, minTimeout: 50, maxTimeout: 300 },
+    });
+    try {
+      this.mergeExternalChanges();
+      const tmp = `${this.path}.${process.pid}.${Date.now()}.${randomUUID()}.tmp`;
+      // 注意不能用 entries()：它会先 reloadIfChanged()，把刚改的内存状态冲掉
+      const payload = `${JSON.stringify([...this.data.values()].map((e) => ({ ...e })), null, 2)}\n`;
+      const fh = await open(tmp, 'w', 0o600);
+      try {
+        await fh.writeFile(payload, 'utf8');
+        await fh.sync();
+      } finally {
+        await fh.close();
+      }
+      await rename(tmp, this.path);
+      // 写后盖指纹，精确等于自己写出去的字节——下次 reload 才不会把自己的写入当成外部改动
+      this.lastHash = SessionCatalog.hashOf(payload);
+    } finally {
+      await release().catch(() => undefined);
+    }
+
     try {
       const dir = await open(dirname(this.path), 'r');
       try {
