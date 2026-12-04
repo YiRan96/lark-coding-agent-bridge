@@ -9,6 +9,7 @@
  *
  * 返回 true 表示这张卡归中台，bridge 不要再按自己的命令/回调逻辑处理。
  */
+import { spawn } from 'node:child_process';
 import { readFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
@@ -45,6 +46,38 @@ export async function forwardConsoleCard(evt: CardActionEvent): Promise<boolean>
 
   // bridge 自己的回调标记：这些是中台之外的卡片，交给下方原有逻辑
   if (value && ('cmd' in value || '__bridge_cb' in value || '__claude_cb' in value)) return false;
+
+  // 汇总卡「点一下接管」：value 里是 digestPick（会话 id），不是中台卡号。
+  // 只有本人能点——卡片可能被转发到群里，别人点了不该接管你的终端。
+  if (value && typeof value.digestPick === 'string') {
+    const owner = process.env.BRIDGE_OWNER_OPEN_ID;
+    if (owner && evt.operator?.openId !== owner) {
+      log.warn('cardAction', 'digest-pick-denied', { by: evt.operator?.openId });
+      return true;
+    }
+
+    const pick = String(value.digestPick);
+    const cwd = String(value.cwd ?? '');
+    const chat = String(value.chat ?? '');
+    const script = String(value.script ?? '');
+    // 只跑接管脚本本身，不接受任意路径
+    if (!cwd || !chat || !/handoff\.mjs$/.test(script)) return true;
+
+    try {
+      // 不 await：接管要发飞书消息、写映射，不能卡住卡片事件的回调
+      spawn(process.execPath, [script, '--pick', pick, '--cwd', cwd, '--chat', chat], {
+        detached: true,
+        stdio: 'ignore',
+        windowsHide: true,
+      }).unref();
+      log.info('cardAction', 'digest-pick', { session: pick.slice(0, 8) });
+    } catch (err) {
+      log.warn('cardAction', 'digest-pick-failed', {
+        err: err instanceof Error ? err.message : String(err),
+      });
+    }
+    return true;
+  }
 
   const name = String(raw?.name ?? '');
   const ask = /^ask_text_submit_(\d+)$/.exec(name);
