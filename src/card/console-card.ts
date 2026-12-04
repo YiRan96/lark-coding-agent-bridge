@@ -79,6 +79,27 @@ export async function forwardConsoleCard(evt: CardActionEvent): Promise<boolean>
     return true;
   }
 
+  // 汇总卡「我知道了」：只把那条等待项作废，不动会话
+  if (value && typeof value.digestAck === 'string') {
+    const owner = process.env.BRIDGE_OWNER_OPEN_ID;
+    if (owner && evt.operator?.openId !== owner) {
+      log.warn('cardAction', 'digest-ack-denied', { by: evt.operator?.openId });
+      return true;
+    }
+    const ack = String(value.digestAck);
+    const script = String(value.script ?? '');
+    if (!/decision-ack\.mjs$/.test(script)) return true;
+    try {
+      spawn(process.execPath, [script, ack], { detached: true, stdio: 'ignore', windowsHide: true }).unref();
+      log.info('cardAction', 'digest-ack', { session: ack.slice(0, 8) });
+    } catch (err) {
+      log.warn('cardAction', 'digest-ack-failed', {
+        err: err instanceof Error ? err.message : String(err),
+      });
+    }
+    return true;
+  }
+
   const name = String(raw?.name ?? '');
   const ask = /^ask_text_submit_(\d+)$/.exec(name);
   const note = /^handling_note_submit_(\d+)$/.exec(name);
