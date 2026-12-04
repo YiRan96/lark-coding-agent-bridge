@@ -1,5 +1,6 @@
-import { readFileSync, statSync } from 'node:fs';
+import { readFileSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
 import { paths } from '../config/paths';
 import { log } from '../core/logger';
 import { writeFileAtomic } from '../platform/atomic-write';
@@ -17,20 +18,27 @@ export class WorkspaceStore {
   private data: WorkspaceData = { chats: {}, named: {} };
   private saving: Promise<void> = Promise.resolve();
   private readonly path: string;
-  /** 上次读到/写到的文件 mtime，用来判断磁盘文件有没有被别人改过。 */
-  private mtimeMs = 0;
-  /** 本进程最后一次落盘时间；5 秒内的读取跳过热重载，避免自我覆盖。 */
-  private lastLocalWriteAt = 0;
+  /**
+   * 当前内存内容对应的磁盘内容哈希。
+   *
+   * 用内容哈希而不是 mtime：mtime 在 Windows 上精度只有 1 秒，同一秒内两次写看不出变化；
+   * 也不用「自己写完 N 秒内跳过重载」那种时间窗——窗口期内外部的改动会被直接忽略。
+   */
+  private lastHash: string | null = null;
 
   constructor(path: string = paths.workspacesFile) {
     this.path = path;
   }
 
+  private static hashOf(bytes: Buffer | string): string {
+    return createHash('sha1').update(bytes).digest('hex');
+  }
+
   async load(): Promise<void> {
     try {
-      const text = await readFile(this.path, 'utf8');
-      this.data = normalizeWorkspaceData(JSON.parse(text) as Partial<WorkspaceData>);
-      this.mtimeMs = statSync(this.path).mtimeMs;
+      const bytes = await readFile(this.path);
+      this.data = normalizeWorkspaceData(JSON.parse(bytes.toString('utf8')) as Partial<WorkspaceData>);
+      this.lastHash = WorkspaceStore.hashOf(bytes);
     } catch (err) {
       if ((err as NodeJS.ErrnoException).code === 'ENOENT') return;
       throw err;
@@ -39,24 +47,24 @@ export class WorkspaceStore {
 
   /**
    * 外部改了 workspaces.json（手工编辑、别的进程写入）时重新加载。
-   * 同步 IO：调用点是同步读方法，不能 await。自己刚写完的 5 秒内跳过。
+   * 同步 IO：调用点是同步读方法，不能 await。写盘完成后指纹设为自己写出的字节。
    */
   reloadIfChanged(): void {
-    if (Date.now() - this.lastLocalWriteAt < 5000) return;
-    let mtimeMs: number;
+    let bytes: Buffer;
     try {
-      mtimeMs = statSync(this.path).mtimeMs;
+      bytes = readFileSync(this.path);
     } catch {
       return;
     }
-    if (mtimeMs === this.mtimeMs) return;
+    const hash = WorkspaceStore.hashOf(bytes);
+    if (hash === this.lastHash) return;
     try {
-      const parsed = JSON.parse(readFileSync(this.path, 'utf8')) as Partial<WorkspaceData>;
+      const parsed = JSON.parse(bytes.toString('utf8')) as Partial<WorkspaceData>;
       this.data = normalizeWorkspaceData(parsed);
-      this.mtimeMs = mtimeMs;
+      this.lastHash = hash;
       log.info('workspace', 'store-reloaded', { chats: Object.keys(this.data.chats).length });
     } catch {
-      // 写了一半或格式坏了：保持内存原样，等下一次改动再试
+      // 写了一半或格式坏了：保持内存原样 + 保留旧指纹，等下一次改动再试
     }
   }
 
@@ -114,17 +122,12 @@ export class WorkspaceStore {
   }
 
   private schedulePersist(): void {
-    this.lastLocalWriteAt = Date.now();
     this.saving = this.saving
       .then(async () => {
-        await writeFileAtomic(this.path, `${JSON.stringify(this.data, null, 2)}\n`, {
-          mode: 0o600,
-        });
-        try {
-          this.mtimeMs = statSync(this.path).mtimeMs;
-        } catch {
-          // 文件刚被删或权限异常：交给下一次 reloadIfChanged 判断
-        }
+        const payload = `${JSON.stringify(this.data, null, 2)}\n`;
+        await writeFileAtomic(this.path, payload, { mode: 0o600 });
+        // 写后盖指纹，精确等于自己写出去的字节——下次 reload 才不会把自己的写入当成外部改动
+        this.lastHash = WorkspaceStore.hashOf(payload);
       })
       .catch((err: unknown) => {
         log.fail('workspace', err, { step: 'persist' });

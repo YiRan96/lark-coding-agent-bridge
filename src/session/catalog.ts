@@ -1,10 +1,11 @@
-import { createHash, randomUUID } from 'node:crypto';
+import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
-import { access, open, rename, mkdir, writeFile } from 'node:fs/promises';
+import { access, mkdir, writeFile } from 'node:fs/promises';
 import * as lockfile from 'proper-lockfile';
 import { dirname } from 'node:path';
 import { paths } from '../config/paths';
 import { log } from '../core/logger';
+import { writeFileAtomic } from '../platform/atomic-write';
 import type { AgentCapabilityId } from '../agent/capability';
 
 export type CatalogAgentId = AgentCapabilityId;
@@ -79,6 +80,18 @@ export class SessionCatalog {
     return createHash('sha1').update(bytes).digest('hex');
   }
 
+  /** load 与热重载共用：解析失败抛错，顶层不是数组返回 null（调用方按「空目录」处理）。 */
+  private static parse(bytes: Buffer): Map<string, SessionCatalogEntry> | null {
+    const raw = JSON.parse(bytes.toString('utf8')) as unknown;
+    if (!Array.isArray(raw)) return null;
+    const next = new Map<string, SessionCatalogEntry>();
+    for (const item of raw) {
+      const entry = normalizeEntry(item);
+      if (entry) next.set(entry.key, entry);
+    }
+    return next;
+  }
+
   async load(): Promise<void> {
     let bytes: Buffer;
     try {
@@ -92,15 +105,8 @@ export class SessionCatalog {
       return;
     }
     try {
-      const raw = JSON.parse(bytes.toString('utf8')) as unknown;
-      this.data.clear();
-      if (Array.isArray(raw)) {
-        for (const item of raw) {
-          const entry = normalizeEntry(item);
-          if (!entry) continue;
-          this.data.set(entry.key, entry);
-        }
-      }
+      const next = SessionCatalog.parse(bytes);
+      this.data = next ?? new Map();
       // 只有解析成功之后才更新指纹：读失败/格式坏了要保持旧值，
       // 否则下一次会把「没读成功的状态」当成「已同步」
       this.lastHash = SessionCatalog.hashOf(bytes);
@@ -126,13 +132,8 @@ export class SessionCatalog {
     const hash = SessionCatalog.hashOf(bytes);
     if (hash === this.lastHash) return false;
     try {
-      const raw = JSON.parse(bytes.toString('utf8')) as unknown;
-      if (!Array.isArray(raw)) return false;
-      const next = new Map<string, SessionCatalogEntry>();
-      for (const item of raw) {
-        const entry = normalizeEntry(item);
-        if (entry) next.set(entry.key, entry);
-      }
+      const next = SessionCatalog.parse(bytes);
+      if (!next) return false;
       this.data = next;
       this.lastHash = hash;
       log.info('session-catalog', 'store-reloaded', { entries: next.size });
@@ -309,32 +310,15 @@ export class SessionCatalog {
     });
     try {
       this.mergeExternalChanges();
-      const tmp = `${this.path}.${process.pid}.${Date.now()}.${randomUUID()}.tmp`;
       // 注意不能用 entries()：它会先 reloadIfChanged()，把刚改的内存状态冲掉
       const payload = `${JSON.stringify([...this.data.values()].map((e) => ({ ...e })), null, 2)}\n`;
-      const fh = await open(tmp, 'w', 0o600);
-      try {
-        await fh.writeFile(payload, 'utf8');
-        await fh.sync();
-      } finally {
-        await fh.close();
-      }
-      await rename(tmp, this.path);
+      // 复用平台原子写：带 rename 重试（Windows 上目标被读取时偶发 EPERM/EBUSY）、
+      // tmp 清理与目录 fsync，不必在这里再实现一遍
+      await writeFileAtomic(this.path, payload, { mode: 0o600 });
       // 写后盖指纹，精确等于自己写出去的字节——下次 reload 才不会把自己的写入当成外部改动
       this.lastHash = SessionCatalog.hashOf(payload);
     } finally {
       await release().catch(() => undefined);
-    }
-
-    try {
-      const dir = await open(dirname(this.path), 'r');
-      try {
-        await dir.sync();
-      } finally {
-        await dir.close();
-      }
-    } catch {
-      // Directory fsync is not available on every platform.
     }
   }
 }
