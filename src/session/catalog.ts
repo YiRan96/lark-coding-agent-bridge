@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { readFileSync, statSync } from 'node:fs';
 import { open, readFile, rename, mkdir } from 'node:fs/promises';
 import { dirname } from 'node:path';
 import { paths } from '../config/paths';
@@ -60,12 +61,18 @@ export class SessionCatalog {
   private data = new Map<string, SessionCatalogEntry>();
   private saving: Promise<void> = Promise.resolve();
   private readonly path: string;
+  private mtimeMs = 0;
 
   constructor(path = `${paths.sessionsFile}.catalog.json`) {
     this.path = path;
   }
 
   async load(): Promise<void> {
+    try {
+      this.mtimeMs = statSync(this.path).mtimeMs;
+    } catch {
+      this.mtimeMs = 0;
+    }
     try {
       const raw = JSON.parse(await readFile(this.path, 'utf8')) as unknown;
       if (!Array.isArray(raw)) {
@@ -85,7 +92,38 @@ export class SessionCatalog {
     }
   }
 
+  /**
+   * 外部进程会直接改这个文件（桌面会话接管：handoff 把某条记录的 sessionId 换掉）。
+   * catalog 原本只在 profile 启动时读一次，所以以前「改完必须重启整个 bridge 才生效」——
+   * 接管一个会话要停 15 秒，代价太大。这里比照 SessionStore 按 mtime 热重载：
+   * 多一次 stat，换来交接不必重启。
+   */
+  private syncIfChanged(): void {
+    let mtime: number;
+    try {
+      mtime = statSync(this.path).mtimeMs;
+    } catch {
+      return; // 文件被删/还没创建：保持内存原样
+    }
+    if (mtime === this.mtimeMs) return;
+    try {
+      const raw = JSON.parse(readFileSync(this.path, 'utf8')) as unknown;
+      if (!Array.isArray(raw)) return;
+      const next = new Map<string, SessionCatalogEntry>();
+      for (const item of raw) {
+        const entry = normalizeEntry(item);
+        if (entry) next.set(entry.key, entry);
+      }
+      this.data = next;
+      this.mtimeMs = mtime;
+      log.info('session-catalog', 'store-reloaded', { entries: next.size });
+    } catch {
+      // 写了一半或格式坏了：保持内存原样，等下一次改动再试
+    }
+  }
+
   activeFor(input: SessionCatalogIdentity): SessionCatalogEntry | undefined {
+    this.syncIfChanged();
     const entry = this.data.get(sessionCatalogKey(input));
     if (!entry || entry.status !== 'active') return undefined;
     if (!matchesIdentity(entry, input)) return undefined;
@@ -195,6 +233,12 @@ export class SessionCatalog {
       await fh.close();
     }
     await rename(tmp, this.path);
+    // 自己写完就把 mtime 记下来，免得下一次 activeFor 把它当成「外部改动」再重载一遍
+    try {
+      this.mtimeMs = statSync(this.path).mtimeMs;
+    } catch {
+      /* 记不到就让它下次重载，无害 */
+    }
     try {
       const dir = await open(dirname(this.path), 'r');
       try {
