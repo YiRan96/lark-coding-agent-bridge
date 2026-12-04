@@ -116,18 +116,18 @@ export class SessionCatalog {
    * 同一秒内两次写看不出变化；`readFile` 之后再 `stat` 还有 TOCTOU（中间被外部写一次，
    * 会把「新指纹」配「旧内容」记下来，下次就漏了）。
    */
-  reloadIfChanged(): void {
+  reloadIfChanged(): boolean {
     let bytes: Buffer;
     try {
       bytes = readFileSync(this.path);
     } catch {
-      return; // 文件被删/读不到：保持内存原样
+      return false; // 文件被删/读不到：保持内存原样
     }
     const hash = SessionCatalog.hashOf(bytes);
-    if (hash === this.lastHash) return;
+    if (hash === this.lastHash) return false;
     try {
       const raw = JSON.parse(bytes.toString('utf8')) as unknown;
-      if (!Array.isArray(raw)) return;
+      if (!Array.isArray(raw)) return false;
       const next = new Map<string, SessionCatalogEntry>();
       for (const item of raw) {
         const entry = normalizeEntry(item);
@@ -136,14 +136,27 @@ export class SessionCatalog {
       this.data = next;
       this.lastHash = hash;
       log.info('session-catalog', 'store-reloaded', { entries: next.size });
+      return true;
     } catch {
       // 写了一半或格式坏了：保持内存原样 + 保留旧指纹，等下一次改动再试
+      return false;
     }
   }
 
   activeFor(input: SessionCatalogIdentity): SessionCatalogEntry | undefined {
-    this.reloadIfChanged();
+    const reloaded = this.reloadIfChanged();
     const entry = this.data.get(sessionCatalogKey(input));
+    // 接管「改了 catalog 却 resume 了旧会话」时靠这行定位：reloaded=false 说明没重载
+    // （hash 没变或文件读不到），reloaded=true 而 hit=false 说明重载了但 key 对不上。
+    log.info('session-catalog', 'lookup', {
+      scope: input.scopeId.slice(0, 8),
+      reloaded,
+      hit: Boolean(entry),
+      status: entry?.status ?? '-',
+      sid: (entry?.sessionId ?? '').slice(0, 8) || '-',
+      hash: (this.lastHash ?? '').slice(0, 8) || '-',
+      entries: this.data.size,
+    });
     if (!entry || entry.status !== 'active') return undefined;
     if (!matchesIdentity(entry, input)) return undefined;
     if (!isValidAgentEntry(entry)) {
