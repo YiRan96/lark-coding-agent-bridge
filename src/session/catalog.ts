@@ -94,11 +94,11 @@ export class SessionCatalog {
 
   /**
    * 外部进程会直接改这个文件（桌面会话接管：handoff 把某条记录的 sessionId 换掉）。
-   * catalog 原本只在 profile 启动时读一次，所以以前「改完必须重启整个 bridge 才生效」——
-   * 接管一个会话要停 15 秒，代价太大。这里比照 SessionStore 按 mtime 热重载：
-   * 多一次 stat，换来交接不必重启。
+   * 写法与 `SessionStore.reloadIfChanged` / `WorkspaceStore.reloadIfChanged` 保持一致：
+   * 比一次 mtime，变了才重读。catalog 原本只在 profile 启动时读一次，所以以前
+   * 「改完必须重启整个 bridge 才生效」——接管一个会话要停 15 秒，代价太大。
    */
-  private syncIfChanged(): void {
+  reloadIfChanged(): void {
     let mtime: number;
     try {
       mtime = statSync(this.path).mtimeMs;
@@ -123,7 +123,7 @@ export class SessionCatalog {
   }
 
   activeFor(input: SessionCatalogIdentity): SessionCatalogEntry | undefined {
-    this.syncIfChanged();
+    this.reloadIfChanged();
     const entry = this.data.get(sessionCatalogKey(input));
     if (!entry || entry.status !== 'active') return undefined;
     if (!matchesIdentity(entry, input)) return undefined;
@@ -171,6 +171,7 @@ export class SessionCatalog {
   }
 
   entries(): SessionCatalogEntry[] {
+    this.reloadIfChanged();
     return [...this.data.values()].map((entry) => ({ ...entry }));
   }
 
