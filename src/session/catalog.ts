@@ -1,6 +1,6 @@
-import { randomUUID } from 'node:crypto';
-import { readFileSync, statSync } from 'node:fs';
-import { open, readFile, rename, mkdir } from 'node:fs/promises';
+import { createHash, randomUUID } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import { open, rename, mkdir } from 'node:fs/promises';
 import { dirname } from 'node:path';
 import { paths } from '../config/paths';
 import { log } from '../core/logger';
@@ -61,53 +61,71 @@ export class SessionCatalog {
   private data = new Map<string, SessionCatalogEntry>();
   private saving: Promise<void> = Promise.resolve();
   private readonly path: string;
-  private mtimeMs = 0;
+  /**
+   * 当前内存内容对应的磁盘内容哈希。
+   *
+   * 用内容哈希而不是 mtime：mtime 在 Windows/网络盘上精度只有 1 秒，同一秒内两次写看不出变化；
+   * 而且 `readFile` 之后再 `stat` 存在 TOCTOU——中间被外部写一次，会把「新指纹」配上「旧内容」
+   * 记下来，下次就漏重载。hash 没有这两个问题，小文件多算一次 sha1 完全可以接受。
+   */
+  private lastHash: string | null = null;
 
   constructor(path = `${paths.sessionsFile}.catalog.json`) {
     this.path = path;
   }
 
+  private static hashOf(bytes: Buffer | string): string {
+    return createHash('sha1').update(bytes).digest('hex');
+  }
+
   async load(): Promise<void> {
+    let bytes: Buffer;
     try {
-      this.mtimeMs = statSync(this.path).mtimeMs;
-    } catch {
-      this.mtimeMs = 0;
-    }
-    try {
-      const raw = JSON.parse(await readFile(this.path, 'utf8')) as unknown;
-      if (!Array.isArray(raw)) {
-        this.data.clear();
+      bytes = readFileSync(this.path);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
+        this.lastHash = null;
         return;
       }
-      this.data.clear();
-      for (const item of raw) {
-        const entry = normalizeEntry(item);
-        if (!entry) continue;
-        this.data.set(entry.key, entry);
-      }
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException).code === 'ENOENT') return;
       log.fail('session-catalog', err, { step: 'load' });
+      return;
+    }
+    try {
+      const raw = JSON.parse(bytes.toString('utf8')) as unknown;
       this.data.clear();
+      if (Array.isArray(raw)) {
+        for (const item of raw) {
+          const entry = normalizeEntry(item);
+          if (!entry) continue;
+          this.data.set(entry.key, entry);
+        }
+      }
+      // 只有解析成功之后才更新指纹：读失败/格式坏了要保持旧值，
+      // 否则下一次会把「没读成功的状态」当成「已同步」
+      this.lastHash = SessionCatalog.hashOf(bytes);
+    } catch (err) {
+      log.fail('session-catalog', err, { step: 'load' });
     }
   }
 
   /**
    * 外部进程会直接改这个文件（桌面会话接管：handoff 把某条记录的 sessionId 换掉）。
-   * 写法与 `SessionStore.reloadIfChanged` / `WorkspaceStore.reloadIfChanged` 保持一致：
-   * 比一次 mtime，变了才重读。catalog 原本只在 profile 启动时读一次，所以以前
-   * 「改完必须重启整个 bridge 才生效」——接管一个会话要停 15 秒，代价太大。
+   * 写法与 `SessionStore.reloadIfChanged` / `WorkspaceStore.reloadIfChanged` 保持一致，
+   * 但**指纹用内容哈希而不是 mtime**：mtime 在 Windows / 网络盘上精度只有 1 秒，
+   * 同一秒内两次写看不出变化；`readFile` 之后再 `stat` 还有 TOCTOU（中间被外部写一次，
+   * 会把「新指纹」配「旧内容」记下来，下次就漏了）。
    */
   reloadIfChanged(): void {
-    let mtime: number;
+    let bytes: Buffer;
     try {
-      mtime = statSync(this.path).mtimeMs;
+      bytes = readFileSync(this.path);
     } catch {
-      return; // 文件被删/还没创建：保持内存原样
+      return; // 文件被删/读不到：保持内存原样
     }
-    if (mtime === this.mtimeMs) return;
+    const hash = SessionCatalog.hashOf(bytes);
+    if (hash === this.lastHash) return;
     try {
-      const raw = JSON.parse(readFileSync(this.path, 'utf8')) as unknown;
+      const raw = JSON.parse(bytes.toString('utf8')) as unknown;
       if (!Array.isArray(raw)) return;
       const next = new Map<string, SessionCatalogEntry>();
       for (const item of raw) {
@@ -115,10 +133,10 @@ export class SessionCatalog {
         if (entry) next.set(entry.key, entry);
       }
       this.data = next;
-      this.mtimeMs = mtime;
+      this.lastHash = hash;
       log.info('session-catalog', 'store-reloaded', { entries: next.size });
     } catch {
-      // 写了一半或格式坏了：保持内存原样，等下一次改动再试
+      // 写了一半或格式坏了：保持内存原样 + 保留旧指纹，等下一次改动再试
     }
   }
 
@@ -222,10 +240,46 @@ export class SessionCatalog {
       });
   }
 
+  /**
+   * 写回之前，先把磁盘上比内存更新的条目并进来（按 `updatedAt` 做 last-write-wins）。
+   *
+   * 为什么必要：catalog 是「内存 Map 全量序列化写回」，任何一次 upsert/archive/gc 都会把整个快照
+   * 写出去。外部进程（桌面会话接管）改了某条的 sessionId、而本进程还没重载就先发生了别的写入，
+   * 这次接管就被**静默覆盖**了。所以写之前必须做一次 CAS。
+   */
+  private mergeExternalChanges(): void {
+    let bytes: Buffer;
+    try {
+      bytes = readFileSync(this.path);
+    } catch {
+      return; // 文件不存在：按内存写
+    }
+    if (SessionCatalog.hashOf(bytes) === this.lastHash) return;
+    try {
+      const raw = JSON.parse(bytes.toString('utf8')) as unknown;
+      if (!Array.isArray(raw)) return;
+      let merged = 0;
+      for (const item of raw) {
+        const entry = normalizeEntry(item);
+        if (!entry) continue;
+        const cur = this.data.get(entry.key);
+        if (!cur || (entry.updatedAt ?? 0) >= (cur.updatedAt ?? 0)) {
+          this.data.set(entry.key, entry);
+          merged += 1;
+        }
+      }
+      if (merged > 0) log.info('session-catalog', 'merged-external', { entries: merged });
+    } catch {
+      // 磁盘内容坏了：按内存写，不因为外部文件异常而卡住
+    }
+  }
+
   private async persist(): Promise<void> {
     await mkdir(dirname(this.path), { recursive: true });
+    this.mergeExternalChanges();
     const tmp = `${this.path}.${process.pid}.${Date.now()}.${randomUUID()}.tmp`;
-    const payload = `${JSON.stringify(this.entries(), null, 2)}\n`;
+    // 注意不能用 entries()：它会先 reloadIfChanged()，把刚改的内存状态冲掉
+    const payload = `${JSON.stringify([...this.data.values()].map((e) => ({ ...e })), null, 2)}\n`;
     const fh = await open(tmp, 'w', 0o600);
     try {
       await fh.writeFile(payload, 'utf8');
@@ -234,12 +288,8 @@ export class SessionCatalog {
       await fh.close();
     }
     await rename(tmp, this.path);
-    // 自己写完就把 mtime 记下来，免得下一次 activeFor 把它当成「外部改动」再重载一遍
-    try {
-      this.mtimeMs = statSync(this.path).mtimeMs;
-    } catch {
-      /* 记不到就让它下次重载，无害 */
-    }
+    // 写后盖指纹，精确等于自己写出去的字节——下次 reload 才不会把自己的写入当成外部改动
+    this.lastHash = SessionCatalog.hashOf(payload);
     try {
       const dir = await open(dirname(this.path), 'r');
       try {
