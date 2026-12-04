@@ -1,4 +1,7 @@
 import pkg from '../../package.json';
+import { readFile, rm } from 'node:fs/promises';
+import { dirname, join } from 'node:path';
+import { spawnSync } from 'node:child_process';
 import { startChannel as realStartChannel, type BridgeChannel } from '../bot/channel';
 import type { Controls } from '../commands';
 import type { AppPaths } from '../config/app-paths';
@@ -32,6 +35,48 @@ import {
 } from './registry';
 
 type StartChannelFn = typeof realStartChannel;
+
+/**
+ * 「桌面会话接管」的收尾。`handoff.mjs` 改完 catalog 后请求本进程退出，并把要发的那句
+ * 「继续（自动接管）」留在 `profiles/<name>/handoff-nudge.json`。
+ *
+ * 为什么不在 handoff 里发：handoff 是本进程派生出来的子进程，本进程退出时会顺手把它一起停掉，
+ * 结果是 catalog 改好了、进程也重启了，消息却没发出去（实测日志断在等待重启脚本的内部）。
+ * 由**新进程**在 profile online 之后发，就不存在「谁先死」的问题，而且用的自然是新 catalog。
+ */
+async function consumeHandoffNudge(appPaths: AppPaths): Promise<void> {
+  const file = join(dirname(appPaths.sessionsFile), 'handoff-nudge.json');
+  let raw: { chatId?: string; text?: string; at?: number; larkRun?: string } | null = null;
+  try {
+    raw = JSON.parse(await readFile(file, 'utf8'));
+  } catch {
+    return; // 没有待办就是常态
+  }
+  await rm(file, { force: true }).catch(() => undefined);
+  if (!raw?.chatId || !raw.text || !raw.larkRun) return;
+  if (Date.now() - (raw.at ?? 0) > 5 * 60 * 1000) {
+    log.warn('handoff-nudge', 'expired', { chatId: raw.chatId });
+    return;
+  }
+
+  // 等 WS 订阅就绪：刚 online 立刻发，消息可能落在这条连接收到事件之前
+  await new Promise((resolve) => setTimeout(resolve, 4000));
+
+  const res = spawnSync(
+    process.execPath,
+    [raw.larkRun, 'im', '+messages-send', '--as', 'user', '--chat-id', raw.chatId, '--text', raw.text],
+    { encoding: 'utf8', windowsHide: true, timeout: 30000 },
+  );
+  if (res.status === 0) {
+    log.info('handoff-nudge', 'sent', { chatId: raw.chatId });
+  } else {
+    log.warn('handoff-nudge', 'failed', {
+      chatId: raw.chatId,
+      status: res.status,
+      err: (res.stderr ?? '').slice(0, 200),
+    });
+  }
+}
 
 export interface SupervisorOptions {
   /** Root config path (config.json). */
@@ -360,6 +405,9 @@ export class Supervisor {
     await managed.bringUp(new Date().toISOString());
     this.managed.set(appPaths.profile, managed);
     log.info('supervisor', 'profile-online', { profile: appPaths.profile, appId: cfg.accounts.app.id });
+    // 「桌面会话接管」：handoff 改完 catalog 后请求本进程退出，把「继续」留在 nudge 文件里。
+    // 必须由**新进程**发这条消息，否则旧进程会用内存里那份旧 catalog 把它消费掉、又接回原会话。
+    void consumeHandoffNudge(appPaths);
   }
 
   /** Take a profile offline (in-process). The supervisor keeps running. */
