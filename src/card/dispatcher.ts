@@ -15,6 +15,7 @@ import type { WorkspaceStore } from '../workspace/store';
 import { commandSessionCatalogIdentity } from '../bot/session-catalog-identity';
 import { lookupMessageThreadId } from '../bot/thread-id';
 import { handleApprovalClick, type ApprovalChannel } from './approval';
+import { forwardConsoleCard } from './console-card';
 
 /** Marker key on a button's value object that flags the cardAction as
  * a callback that should be forwarded back to the agent instead
@@ -44,6 +45,10 @@ export interface CardDispatchDeps {
 }
 
 export async function handleCardAction(deps: CardDispatchDeps): Promise<void> {
+  // 中台卡片先转发：ask 的文字表单提交没有 action.value，必须赶在下面 `!value` 早退之前。
+  // approval 卡与 bridge 自己的回调都不带中台的 card 字段，会被它自己排除掉。
+  if (await forwardConsoleCard(deps.evt)) return;
+
   const value = deps.evt.action.value;
   if (!value || typeof value !== 'object') return;
   const payload = value as Record<string, unknown>;
