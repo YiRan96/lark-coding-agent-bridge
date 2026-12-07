@@ -1,5 +1,5 @@
 import dns from 'node:dns';
-import { writeFileSync } from 'node:fs';
+import { rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
@@ -277,8 +277,35 @@ function parkWithShutdown(
     cleanupTmpFiles(appPaths.userRegistryFile);
   });
 
+  // 上次拒绝重启留下的忙标记不能带进新进程，否则下一次脚本会误判
+  try {
+    rmSync(join(appPaths.profileDir, 'control.busy'), { force: true });
+  } catch {
+    /* 清不掉也不影响启动，脚本会因进程已退出而继续 */
+  }
+
   stopControl = startLocalControlListener(appPaths, {
-    exit: () => void shutdown('CONTROL'),
+    exit: () => {
+      void (async () => {
+        const active = supervisor.activeRunCount();
+        if (active > 0) {
+          // 不退出，给 restart-silent.cmd 留一个可检测的忙标记；脚本看到后
+          // 会取消重启，而不是等 30 秒后强杀一个正在跑的任务。
+          try {
+            writeFileSync(
+              join(appPaths.profileDir, 'control.busy'),
+              JSON.stringify({ at: new Date().toISOString(), active }),
+              'utf8',
+            );
+          } catch {
+            /* 标记写不进去时脚本会走到超时强杀；这里不主动退出，保留最后一道人工判断 */
+          }
+          log.warn('control', 'exit-refused', { active });
+          return;
+        }
+        await shutdown('CONTROL');
+      })();
+    },
     reconnect: () => {
       void supervisor.restartProfile(appPaths.profile).catch((err) => {
         log.fail('control', err, { step: 'reconnect' });

@@ -1,15 +1,15 @@
-import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 
 /**
  * 「这条消息算不算一个任务，要不要开话题」的判定。
  *
- * 原来是读中控台的 workflows.json（关键词）和 tasks.json（活跃任务）。
- * 现在这两份都由 bridge 自己维护：
- *   - 关键词：内置 + 可选的 ~/.lark-channel/topics.json 覆盖（本地文件，不需要谁在跑）
- *   - 活跃任务：进程内记录，run 开始时标记、结束时清掉
- * 中控台只在它自己那侧另存一份，不再影响群里的判定。
+ * 只影响**回复位置**（群顶层是否开新话题），不决定会话作用域——作用域见
+ * `scope.ts`：普通群按人、话题群按话题、私聊按 chatId。这样追问续接不依赖
+ * 任何可变状态，任务判定错了最多是话题开得不对，不会丢上下文。
+ *
+ * 关键词：内置 + 可选的 ~/.lark-channel/topics.json 覆盖（本地文件，不依赖中控台）。
  */
 
 /** 内置任务词。前 13 个沿用中控台时代的词表，后面几个补常见说法。 */
@@ -33,73 +33,8 @@ const BUILTIN_WORDS = [
   '打不开',
 ];
 
-/** 每个「群 + 发送人」最近一次任务落在哪个会话。 */
-interface TaskRoute {
-  scope: string;
-  since: number;
-}
-
-/**
- * 任务路线的有效期。
- *
- * 任务结束后**不能删**：追问要接回同一个 session，否则用户补一句「刚才那个再改一下」
- * 就会新开会话、把上下文全丢掉。12 小时足够覆盖一轮工作，又不会把昨天的话题续上。
- */
-const TASK_ROUTE_TTL_MS = 12 * 60 * 60 * 1000;
-
 function bridgeHome(): string {
   return process.env.LARK_CHANNEL_HOME ?? join(homedir(), '.lark-channel');
-}
-
-function routesFile(): string {
-  return join(bridgeHome(), 'task-routes.json');
-}
-
-function routeKey(chatId: string, senderId: string): string {
-  return `${chatId}:${senderId}`;
-}
-
-function loadRoutes(): Record<string, TaskRoute> {
-  let raw: Record<string, TaskRoute>;
-  try {
-    raw = JSON.parse(readFileSync(routesFile(), 'utf8')) as Record<string, TaskRoute>;
-  } catch {
-    return {};
-  }
-  const now = Date.now();
-  const out: Record<string, TaskRoute> = {};
-  for (const [key, entry] of Object.entries(raw || {})) {
-    if (!entry || typeof entry.scope !== 'string' || !Number.isFinite(entry.since)) continue;
-    if (now - entry.since > TASK_ROUTE_TTL_MS) continue;
-    out[key] = entry;
-  }
-  return out;
-}
-
-/**
- * 记住「这个人在这个群最近一次任务落在哪个会话」。
- *
- * 只在真正开新任务时写。之后的追问直接复用这个 scope，既保留上下文，
- * 又让不同人的任务各自独立、能并行。
- */
-export function rememberTaskRoute(chatId: string, senderId: string, scope: string): void {
-  if (!chatId || !senderId || !scope) return;
-  const routes = loadRoutes();
-  routes[routeKey(chatId, senderId)] = { scope, since: Date.now() };
-  try {
-    mkdirSync(bridgeHome(), { recursive: true });
-    // 先写临时文件再改名：进程在写一半时退出，不会留下半截 JSON 把路线全丢掉
-    const tmp = `${routesFile()}.${process.pid}.tmp`;
-    writeFileSync(tmp, `${JSON.stringify(routes)}\n`, 'utf8');
-    renameSync(tmp, routesFile());
-  } catch {
-    // 落盘失败时这一轮仍按算出的 scope 运行，只是下一条消息接不回来
-  }
-}
-
-/** 这个人上一条任务所在的会话；没有或已过期返回 undefined。 */
-export function taskScopeFor(chatId: string, senderId: string): string | undefined {
-  return loadRoutes()[routeKey(chatId, senderId)]?.scope;
 }
 
 /** 可在 ~/.lark-channel/topics.json 里写 { "words": ["..."] } 追加关键词。 */
@@ -116,12 +51,8 @@ export function topicWords(): string[] {
   return [...words];
 }
 
-/** 明确表示「这是另一件事」，用来结束上一轮任务的续接。 */
+/** 明确的「这是另一件事」说法，命中就当作任务。 */
 const NEW_TASK_RE = /新任务|新需求|新问题|另一个问题|另一个任务|另一件事|换个话题/i;
-
-export function isExplicitNewTask(text: string): boolean {
-  return NEW_TASK_RE.test(text);
-}
 
 /**
  * 纯问答（「这个接口怎么改」「群成员有哪些」）不开话题；任务特征命中才开。

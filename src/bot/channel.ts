@@ -37,9 +37,11 @@ import {
   getCotMessages,
   getMaxConcurrentRuns,
   getMessageReplyMode,
+  getResumeInterruptedRuns,
   getRunIdleTimeoutMs,
   getShowToolCalls,
 } from '../config/schema';
+import { buildAutoMentionIds, recordThreadParticipant } from './thread-participants';
 import { resolveAppSecret } from '../config/secret-resolver';
 import { log, reportMetric, withTrace } from '../core/logger';
 import { MediaCache, type LocalAttachment } from '../media/cache';
@@ -49,7 +51,8 @@ import {
 } from '../media/attachment';
 import { canUseDm, canUseGroup, requireMentionForChat } from '../policy/access';
 import { memberOf } from './access';
-import { isExplicitNewTask, isTaskTurn, rememberTaskRoute, taskScopeFor } from './topic-rules';
+import { isTaskTurn } from './topic-rules';
+import { scopeIdFor } from './scope';
 import { MeetingManager } from '../meeting/manager';
 import type { VcRequestClient } from '../meeting/api';
 import { attachMeetingAgent, summarizeEndedMeeting } from '../meeting/orchestrator';
@@ -63,7 +66,7 @@ import type { WorkspaceStore } from '../workspace/store';
 import { ActiveRuns, type RunHandle } from './active-runs';
 import { ChatModeCache, type ChatMode } from './chat-mode-cache';
 import { handleCommentMention } from './comments';
-import { recordRunSessionEvent, startRunFlow } from './run-flow';
+import { recordRunSessionEvent, startRunFlow, type StartRunFlowResult } from './run-flow';
 import { commandSessionCatalogIdentity } from './session-catalog-identity';
 import { startKeepalive } from './keepalive';
 import { PendingQueue } from './pending-queue';
@@ -271,6 +274,12 @@ function stringifyArgs(args: unknown[]): string {
 
 export interface BridgeChannel {
   channel: LarkChannel;
+  /** 当前活跃 run 数；重启前用它判断是否要拒绝/排空。 */
+  activeRunCount(): number;
+  /** 取走未完成的 run 快照（调用方负责发中断通知，避免重复）。 */
+  takeInflight(): InflightEntry[];
+  /** 在当前连接上通知这些 run 被中断。 */
+  notifyInterrupted(entries: InflightEntry[]): Promise<void>;
   disconnect(): Promise<void>;
 }
 
@@ -282,6 +291,13 @@ export interface StartChannelDeps {
   workspaces: WorkspaceStore;
   controls: Controls;
   appPaths?: Pick<AppPaths, 'secretsFile' | 'keystoreSaltFile' | 'mediaDir' | 'profileDir'>;
+  /**
+   * 启动时是否把上次残留的 inflight 条目通知回原会话。
+   *
+   * 进程冷启动为 true；进程内 profile 重启（connect-before-disconnect）为 false——
+   * 旧 bridge 在 disconnect 时负责通知，新 bridge 再通知会重复。
+   */
+  notifyInflightOnStart?: boolean;
 }
 
 export async function startChannel(deps: StartChannelDeps): Promise<BridgeChannel> {
@@ -404,13 +420,14 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
       });
       try {
         const resolvedMode = await chatModeCache.resolve(channel, firstMsg.chatId);
-        // Feishu/Lark converted topic groups may still resolve as `group` from
-        // the chat info API/cache, while message events already carry threadId.
-        // Treat threadId as authoritative for IM messages so scope and replies
-        // stay isolated per topic.
-        const mode = firstMsg.threadId ? 'topic' : resolvedMode;
-        if (firstMsg.threadId && resolvedMode !== 'topic') {
-          chatModeCache.invalidate(firstMsg.chatId);
+        // 与 intake 保持一致：是否话题群看真实群类型，不看消息有没有 threadId。
+        // 普通群的 thread 只是回复位置，scope 仍是 chatId:user:<sender>。
+        const mode = resolvedMode === 'topic' ? 'topic' : resolvedMode;
+        if (
+          firstMsg.threadId &&
+          resolvedMode !== 'topic' &&
+          chatModeCache.invalidateForThread(firstMsg.chatId)
+        ) {
           logThreadModeOverride({
             chatId: firstMsg.chatId,
             resolvedMode,
@@ -620,7 +637,63 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
 
   // 连接建立后再通知，避免启动阶段的发送失败。takeAll 读取即清空：
   // 提示只发一次，失败也不在下次启动重复刷屏。
-  if (inflight) void notifyInterruptedRuns(channel, inflight.takeAll());
+  // 进程内 profile 重启由旧 bridge 在 disconnect 时通知，这里跳过以免重复。
+  if (inflight && deps.notifyInflightOnStart !== false) {
+    const resumeMode = getResumeInterruptedRuns(cfg);
+    const entries = inflight.takeAll().filter((entry) => {
+      const at = Date.parse(entry.startedAt);
+      // 超过 24 小时的残留不再打扰；时间解析失败的保留，交给通知兜底
+      return !Number.isFinite(at) || Date.now() - at <= 24 * 60 * 60 * 1000;
+    });
+    if (entries.length > 0 && resumeMode !== 'off') {
+      void (async () => {
+        await notifyInterruptedRuns(
+          channel,
+          entries,
+          resumeMode === 'auto' ? 'auto' : 'notify',
+        );
+        if (resumeMode !== 'auto') return;
+        for (const entry of entries) {
+          const msg = syntheticResumeMessage(entry);
+          if (!msg) continue;
+          const runMode: ChatMode =
+            entry.chatMode ?? (entry.chatType === 'p2p' ? 'p2p' : entry.threadId ? 'topic' : 'group');
+          void withTrace(
+            { chatId: entry.chatId, threadId: msg.threadId, messageId: msg.messageId },
+            async () => {
+              pending.block(entry.scopeId);
+              runningBatchByScope.set(entry.scopeId, [msg]);
+              try {
+                await runAgentBatch({
+                  channel,
+                  executor,
+                  sessions,
+                  sessionCatalog,
+                  workspaces,
+                  media,
+                  batch: [msg],
+                  controls,
+                  cotClient,
+                  callbackAuth,
+                  activePolicyFingerprints,
+                  lastRunModelByScope,
+                  scope: entry.scopeId,
+                  mode: runMode,
+                  inflight,
+                  autoResume: true,
+                });
+              } catch (err) {
+                log.fail('auto-resume', err, { scope: entry.scopeId });
+              } finally {
+                runningBatchByScope.delete(entry.scopeId);
+                pending.unblock(entry.scopeId);
+              }
+            },
+          );
+        }
+      })();
+    }
+  }
 
   // App-level keepalive: 15s probe + wake-up detection + HTTP reachability.
   // Defense-in-depth — the SDK's pingTimeout watchdog handles half-dead WS,
@@ -643,6 +716,9 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
 
   return {
     channel,
+    activeRunCount: () => activeRuns.snapshot().length,
+    takeInflight: () => inflight?.takeAll() ?? [],
+    notifyInterrupted: (entries) => notifyInterruptedRuns(channel, entries),
     disconnect: async () => {
       activeRuns.pauseNewRuns('bridge-disconnect');
       ownerRefresh.stop();
@@ -654,8 +730,9 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
       meetingManager?.dispose();
       controls.meeting = undefined;
       pending.cancelAll();
-      const [disconnectResult, stopAllResult, ...flushResults] = await Promise.allSettled([
-        channel.disconnect(),
+      // 先取走快照再停 run：run 收尾的 finally 可能把条目删掉。
+      const interrupted = inflight?.takeAll() ?? [];
+      const [stopAllResult, ...flushResults] = await Promise.allSettled([
         activeRuns.stopAll(),
         sessions.flush(),
         sessionCatalog?.flush(),
@@ -670,9 +747,11 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
           log.fail('disconnect', result.reason, { step: `flush-${idx}` });
         }
       }
-      if (disconnectResult.status === 'rejected') {
-        throw disconnectResult.reason;
+      // run 已停，但 WS 还连着：趁现在把「被中断」发回原会话
+      if (interrupted.length > 0) {
+        await notifyInterruptedRuns(channel, interrupted);
       }
+      await channel.disconnect();
     },
   };
 }
@@ -810,47 +889,28 @@ async function intakeMessage(deps: IntakeDeps): Promise<void> {
     }
   }
   // Carry the (possibly backfilled) threadId on the message so the batched
-  // flush — which reads `firstMsg.threadId` for reply routing and topic scope —
-  // sees it.
+  // flush — which reads `firstMsg.threadId` for reply routing — sees it.
   const emsg: NormalizedMessage = threadId === msg.threadId ? msg : { ...msg, threadId };
-  // Some groups are converted into topic groups after creation. In that state
-  // getChatMode can lag behind the message event shape, so threadId is the
-  // stronger signal for topic-scoped sessions and reply routing.
-  const chatMode = threadId ? 'topic' : resolvedMode;
-  if (threadId && resolvedMode !== 'topic') {
-    chatModeCache.invalidate(msg.chatId);
+  // 会话边界只由「真实的群类型」决定：话题群按话题、普通群按人、私聊按 chatId。
+  // threadId 在普通群里只是回复位置（回复到某个话题里），不是会话边界；把它当
+  // 会话 key 会让顶层消息和话题内追问拿到两个 session。
+  const chatMode = resolvedMode === 'topic' ? 'topic' : resolvedMode;
+  if (threadId && resolvedMode !== 'topic' && chatModeCache.invalidateForThread(msg.chatId)) {
+    // 群可能刚被转成话题群，getChatMode 会滞后：清一次缓存，下条消息重新探测。
+    // 本次仍按当前 resolvedMode 处理，避免把普通群的线程消息误当成话题。
     logThreadModeOverride({
       chatId: msg.chatId,
       resolvedMode,
       threadId,
     });
   }
-  // 群顶层消息若开启新任务，给它独立的会话作用域。
-  //
-  // 为什么必须在这里改而不是只改回复方式：`wantThread` 只控制回复发到哪，
-  // 而 scope 在这一行就定死了。以前即使开了话题，session 仍挂在 chatId 上，
-  // 群照样被一个 run 占满，别人还是会被 run-already-active 挡住——
-  // 「开了话题却不能并行」就是这么来的。
-  //
-  // 只有「没有可续接的任务」或用户明说「换个话题」才开新 scope。同一个人
-  // 后续的消息一律接回上一条任务的 session：任务结束后也保留这个映射，
-  // 否则每轮都会新开 session，上下文直接丢掉。
-  // 私聊没有话题可开，始终用 chatId 作为唯一会话。
-  const messageText = String(msg.content ?? '');
-  const topLevelGroup = msg.chatType !== 'p2p' && chatMode !== 'topic' && !threadId;
-  const priorTaskScope = topLevelGroup ? taskScopeFor(msg.chatId, msg.senderId) : undefined;
-  const startNewTask =
-    topLevelGroup &&
-    (isExplicitNewTask(messageText) || (!priorTaskScope && isTaskTurn(messageText)));
-  // 锚点必须是**本条**消息 ID：回复时指定 reply_in_thread，飞书会把被回复的
-  // 那条消息（也就是本条）作为话题根，后续消息的 thread_id 正好等于它。
-  // 用 rootId 反而会让锚点指向引用目标，和线程根对不上，话题内的追问会落到别的会话。
-  const taskAnchor = startNewTask ? msg.messageId : undefined;
-  const scope = chatMode === 'topic' && threadId
-    ? `${msg.chatId}:${threadId}`
-    : taskAnchor
-      ? `${msg.chatId}:${taskAnchor}`
-      : priorTaskScope ?? msg.chatId;
+  const scope = scopeIdFor({
+    chatId: msg.chatId,
+    chatType: msg.chatType,
+    mode: chatMode,
+    threadId,
+    senderId: msg.senderId,
+  });
   log.info('intake', 'enter', {
     scope,
     chatType: msg.chatType,
@@ -894,6 +954,17 @@ async function intakeMessage(deps: IntakeDeps): Promise<void> {
   // 没 @ 的消息随后仍然直接 return，不触发 run——只是把它们留给下一次真正被叫到时用。
   if (chatMode === 'topic' && threadId) {
     recordTopicBuffer(scope, emsg, channel.botIdentity?.openId);
+  }
+  // 话题参与者：普通群自己开的回复线程也算，用于回复时自动 @ 当事人
+  if (threadId) {
+    recordThreadParticipant({
+      chatId: emsg.chatId,
+      threadId,
+      senderId: emsg.senderId,
+      ...(emsg.senderName ? { senderName: emsg.senderName } : {}),
+      ...(emsg.senderType ? { senderType: emsg.senderType } : {}),
+      ...(channel.botIdentity?.openId ? { botOpenId: channel.botIdentity.openId } : {}),
+    });
   }
 
   if (
@@ -966,9 +1037,6 @@ async function intakeMessage(deps: IntakeDeps): Promise<void> {
     }
   }
 
-  // 确认这条消息真的会进入队列（不是命令、没有被 @ 策略丢掉）后再记路线，
-  // 否则「没 @ 机器人的长消息」也会留下一个永远没人用到的会话锚点。
-  if (startNewTask) rememberTaskRoute(msg.chatId, msg.senderId, scope);
   const size = pending.push(scope, emsg);
   log.info('intake', 'queued', { scope, queueSize: size, debounceMs: DEBOUNCE_MS });
 }
@@ -980,12 +1048,17 @@ async function intakeMessage(deps: IntakeDeps): Promise<void> {
 async function notifyInterruptedRuns(
   channel: LarkChannel,
   entries: InflightEntry[],
+  resumeMode: 'notify' | 'auto' = 'notify',
 ): Promise<void> {
   for (const entry of entries) {
     const preview = entry.promptPreview.replace(/\s+/g, ' ').slice(0, 80);
-    const body =
-      `⚠️ 上一次任务在 bridge 重启时被中断：${preview}\n` +
-      '如需继续，请重新发送消息或补一句「继续」。';
+    // 只 @ 原任务发起人；群顶层交接通知同理
+    const mention = entry.senderId ? `<at user_id="${entry.senderId}"></at> ` : '';
+    const tail =
+      resumeMode === 'auto'
+        ? '将自动继续原任务（如已完成请忽略后续输出）。'
+        : '如需继续，请重新发送消息或补一句「继续」。';
+    const body = `${mention}⚠️ 上一次任务在 bridge 重启时被中断：${preview}\n${tail}`;
     try {
       await channel.send(entry.chatId, { markdown: body }, {
         replyTo: entry.messageId,
@@ -1008,6 +1081,32 @@ async function notifyInterruptedRuns(
   }
 }
 
+/** 把重启残留的 inflight 快照还原成一条合成用户消息，交给正常 run 流程。 */
+function syntheticResumeMessage(entry: InflightEntry): NormalizedMessage | undefined {
+  const prompt = (entry.prompt ?? entry.promptPreview ?? '').trim();
+  if (!entry.senderId || !entry.chatType || !prompt) return undefined;
+  return {
+    messageId: entry.messageId,
+    chatId: entry.chatId,
+    chatType: entry.chatType as NormalizedMessage['chatType'],
+    ...(entry.chatMode ? { chatMode: entry.chatMode } : {}),
+    senderId: entry.senderId,
+    ...(entry.senderName ? { senderName: entry.senderName } : {}),
+    senderType: 'user',
+    senderIsBot: false,
+    content:
+      '[自动继续] 上一轮任务因 bridge 重启被中断。先检查已完成部分，避免重复执行已完成的写操作，然后继续完成原任务：\n' +
+      prompt,
+    rawContentType: 'text',
+    resources: [],
+    mentions: [],
+    mentionAll: false,
+    mentionedBot: true,
+    ...(entry.threadId ? { threadId: entry.threadId } : {}),
+    createTime: Date.now(),
+  };
+}
+
 interface RunBatchDeps {
   channel: LarkChannel;
   executor: RunExecutor;
@@ -1024,6 +1123,8 @@ interface RunBatchDeps {
   scope: string;
   mode: ChatMode;
   inflight?: InflightStore;
+  /** 重启后自动继续的合成 run：跳过「已开话题」交接通知。 */
+  autoResume?: boolean;
 }
 
 async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
@@ -1077,7 +1178,7 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
   const quoteTargets = [
     ...new Set(
       batch
-        .map((m) => replyQuoteTargetForMessage(m, mode))
+        .map((m) => replyQuoteTargetForMessage(m))
         .filter((id): id is string => Boolean(id) && !batchIds.has(id!)),
     ),
   ];
@@ -1278,30 +1379,41 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
   // topic discussion breaks visually.
   // 群顶层 @ 消息先本地判一次要不要开话题：私聊不开，话题内的消息继续跟话题，
   // 只有命中任务特征才新开。判定只读本地状态文件，中控台不在线也照常工作。
-  // 私聊不开话题；已经在话题里的一律跟话题；群顶层则看这条消息本身是不是任务，
-  // 或者这个人是否已有可续接的任务——追问也要落到同一个话题/会话里。
-  //
-  // 回复目标必须用**任务锚点**而不是当前消息：话题根就是锚点，后续消息的
-  // thread_id 才会等于 scope 的后半段。用当前消息另开话题，会让线程里的
-  // 追问落到另一个会话，上下文又断了。
-  const priorTaskScope =
-    lastMsg.chatType === 'p2p' ? undefined : taskScopeFor(lastMsg.chatId, lastMsg.senderId);
-  // 只认「这条批次的 scope 自己的锚点」：批处理期间用户若已开了新任务，
-  // 路线会指向新 scope，拿它当回复目标会把这一轮塞进错误的线程。
-  const taskAnchor =
-    priorTaskScope === scope && !lastMsg.threadId
-      ? scope.slice(lastMsg.chatId.length + 1)
-      : undefined;
+  // 私聊不开话题；已经在话题里的一律跟话题；群顶层任务按关键词/长度开新话题。
+  // scope 与回复位置无关：普通群按人，顶层消息和话题内追问始终是同一个会话。
   const wantThread =
-    lastMsg.chatType === 'p2p'
-      ? false
-      : Boolean(lastMsg.threadId)
-        ? true
-        : Boolean(taskAnchor) || isTaskTurn(String(lastMsg.content ?? ''));
+    lastMsg.chatType !== 'p2p' &&
+    (Boolean(lastMsg.threadId) || isTaskTurn(String(lastMsg.content ?? '')));
   const sendOpts = {
-    replyTo: taskAnchor || lastMsg.messageId,
+    replyTo: lastMsg.messageId,
     ...(wantThread ? { replyInThread: true } : {}),
   };
+  const autoMentionIds = buildAutoMentionIds({
+    chatId,
+    chatType: lastMsg.chatType,
+    ...(lastMsg.threadId ? { threadId: lastMsg.threadId } : {}),
+    wantThread,
+    batch,
+    ...(controls.botOwnerId ? { ownerId: controls.botOwnerId } : {}),
+    ...(channel.botIdentity?.openId ? { botOpenId: channel.botIdentity.openId } : {}),
+  });
+  // 群顶层新任务的交接通知暂不发送：首条回复已经会自动 @ 发起人，
+  // 再发一条「识别到新任务」只是多一条噪音。需要时取消注释即可。
+  // if (
+  //   !deps.autoResume &&
+  //   lastMsg.chatType !== 'p2p' &&
+  //   !lastMsg.threadId &&
+  //   wantThread
+  // ) {
+  //   const mention = `<at user_id="${lastMsg.senderId}"></at>`;
+  //   void channel
+  //     .send(
+  //       chatId,
+  //       { markdown: `${mention} 识别到新任务，将在话题内继续，请到话题里查看结果。` },
+  //       { replyTo: lastMsg.messageId },
+  //     )
+  //     .catch((err) => log.warn('flush', 'handoff-notice-failed', { err: String(err) }));
+  // }
   log.info('flush', 'reply-target', {
     scope,
     mode,
@@ -1315,11 +1427,14 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
     firstMsg.chatType === 'p2p'
       ? canUseDm(controls.profileConfig, controls, firstMsg.senderId)
       : canUseGroup(controls.profileConfig, controls, firstMsg.chatId, firstMsg.senderId);
+  // 普通群的 threadId 只是回复位置，不参与会话身份：写进 policyFingerprint
+  // 会让「顶层任务」和「话题内追问」算出不同的 catalog key，resume 直接失效。
+  // 话题群的 threadId 才是真正的会话边界，保留。
   const scopeContext: ScopeContext = {
     source: 'im',
     chatId,
     actorId: firstMsg.senderId,
-    ...(threadId ? { threadId } : {}),
+    ...(mode === 'topic' && threadId ? { threadId } : {}),
   };
   // 访客与只读成员的这一轮降到只读：Claude 走 plan 模式（读代码、git fetch 仍可用），
   // codex 走 read-only 沙箱。只收窄这一轮，不动 profile 本身。
@@ -1338,28 +1453,38 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
     runProfileConfig.agentKind === 'codex'
       ? codexCapability(runProfileConfig)
       : claudeCapability(runProfileConfig);
-  const flow = await startRunFlow({
-    scopeId: scope,
-    scope: scopeContext,
-    prompt,
-    attachments: attachments.map(toPolicyAttachment),
-    access: accessDecision,
-    capability,
-    profileConfig: runProfileConfig,
-    sessions,
-    sessionCatalog,
-    workspaces,
-    executor,
-    now: Date.now(),
-    stopGraceMs: getAgentStopGraceMs(controls.cfg),
-    observability: {
-      profile: controls.profile,
-      agent: capability.agentId,
-      source: 'im',
-      stage: 'submit',
-    },
-  });
+  // 进程池排队发生在 startRunFlow 内部，可能等上几十秒。先把 Typing 挂上，
+  // 用户至少知道消息被收到了；被拒绝或异常时再摘掉。
+  const reactionPromise = addWorkingReaction(channel, lastMsg.messageId);
+  let flow: StartRunFlowResult;
+  try {
+    flow = await startRunFlow({
+      scopeId: scope,
+      scope: scopeContext,
+      prompt,
+      attachments: attachments.map(toPolicyAttachment),
+      access: accessDecision,
+      capability,
+      profileConfig: runProfileConfig,
+      sessions,
+      sessionCatalog,
+      workspaces,
+      executor,
+      now: Date.now(),
+      stopGraceMs: getAgentStopGraceMs(controls.cfg),
+      observability: {
+        profile: controls.profile,
+        agent: capability.agentId,
+        source: 'im',
+        stage: 'submit',
+      },
+    });
+  } catch (err) {
+    scheduleWorkingReactionCleanup(channel, lastMsg.messageId, reactionPromise, 'error');
+    throw err;
+  }
   if (!flow.ok) {
+    scheduleWorkingReactionCleanup(channel, lastMsg.messageId, reactionPromise, 'error');
     log.info('run-flow', 'rejected', { scope, code: flow.rejectReason.code });
     log.warn('policy', 'denied', {
       scope,
@@ -1378,9 +1503,14 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
   inflight?.start({
     scopeId: scope,
     chatId,
+    chatType: firstMsg.chatType,
+    chatMode: mode,
     ...(threadId ? { threadId } : {}),
     messageId: lastMsg.messageId,
     promptPreview: firstText.slice(0, 200),
+    prompt: firstText.slice(0, 4000),
+    senderId: firstMsg.senderId,
+    ...(firstMsg.senderName ? { senderName: firstMsg.senderName } : {}),
     startedAt: new Date().toISOString(),
   });
   const handle = execution.handle;
@@ -1473,6 +1603,8 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
     queueWaitMs: flow.queueWaitMs,
     // 进度行显示「第 N 步 · 已 M:SS」，这两个数会跳动，用户才知道它在干活
     startedAt: runStartedAt,
+    // 话题内/群顶层任务自动 @ 管理员、本轮发送人和话题参与者
+    mentions: autoMentionIds,
   };
 
   // 群聊卡片里的纯文本 @名字 不会触发飞书提醒，渲染前按群成员名单补成真实 at。
@@ -1491,13 +1623,6 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
     return resolveMentions ? resolveMentionsInCard(channel, chatId, card) : card;
   };
 
-  // For non-card modes Claude's output doesn't surface visually until either
-  // a first streamed token (markdown mode) or the whole run ends (text mode).
-  // Add a "Typing" reaction to the triggering message as an instant ack, but
-  // never let that outbound API call block agent event draining.
-  // 卡片和思维链都要等一会儿才出现，先挂 Typing 反应做个即时回执：
-  // 用户至少能确认消息已经被收到，不会因为「没动静」重复发送。
-  const reactionPromise = addWorkingReaction(channel, lastMsg.messageId);
   let finalTerminal: RunState['terminal'] = 'done';
 
   try {
@@ -1959,11 +2084,14 @@ async function sendFinalReply(input: {
   state: RunState;
   replyMode: ReturnType<typeof getMessageReplyMode>;
   sendOpts: { replyTo: string; replyInThread?: boolean };
-  cardRenderOptions: { signCallback?: (action: string) => string };
+  cardRenderOptions: { signCallback?: (action: string) => string; mentions?: string[] };
   /** 群聊时把正文里的纯文本 `@名字` 解析成真实 at（飞书不认纯文本 at）。 */
   resolveMentions?: boolean;
 }): Promise<void> {
-  const body = renderText(input.state);
+  const textBody = renderText(input.state);
+  const mentions = input.cardRenderOptions.mentions ?? [];
+  const mentionLine = mentions.map((id) => `<at user_id="${id}"></at>`).join(' ');
+  const body = [mentionLine, textBody].filter(Boolean).join('\n');
   const sendOpts = input.resolveMentions
     ? { ...input.sendOpts, resolveMentionsInText: true }
     : input.sendOpts;
@@ -1971,7 +2099,7 @@ async function sendFinalReply(input: {
   // Nothing deliverable to send (agent produced no text on a clean finish;
   // error/interrupt/timeout keep `body` non-empty via their notices). Skip
   // rather than post an empty card that renders as "(no content)".
-  if (!body.trim()) {
+  if (!textBody.trim()) {
     log.info('outbound', 'skip-empty', { scope: input.scope, mode: input.replyMode });
     return;
   }
@@ -2461,16 +2589,15 @@ function mergeMentions(batch: NormalizedMessage[]): BridgePromptMention[] {
   return out;
 }
 
-function replyQuoteTargetForMessage(
-  msg: NormalizedMessage,
-  mode: ChatMode,
-): string | undefined {
+function replyQuoteTargetForMessage(msg: NormalizedMessage): string | undefined {
   const replyTo = msg.replyToMessageId;
   if (!replyTo) return undefined;
 
-  // Feishu topic messages use root_id/parent_id as the topic root anchor even
-  // for ordinary in-topic messages. Treat that as structure, not a quote.
-  if (mode === 'topic' && msg.threadId && msg.rootId && replyTo === msg.rootId) {
+  // Feishu thread messages use root_id/parent_id as the thread root anchor even
+  // for ordinary in-thread messages. Treat that as structure, not a quote.
+  // 普通群里机器人开的回复线程也一样：线程根不是用户引用，把它当引用注入会
+  // 让每次追问多一次 API 调用和一段已经在会话里的重复上下文。
+  if (msg.threadId && msg.rootId && replyTo === msg.rootId) {
     return undefined;
   }
   return replyTo;

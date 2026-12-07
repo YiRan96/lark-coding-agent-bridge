@@ -1,3 +1,4 @@
+import { splitStatsTail } from '../core/reply-text';
 import { deepMaskEmails } from './mask-email';
 import type { Block, FooterStatus, RunState, ToolEntry } from './run-state';
 import { toolBodyMd, toolHeaderText } from './tool-render';
@@ -47,18 +48,7 @@ function cardHeaderTemplate(state: RunState): string {
  * 判据取行为特征而不是固定前缀：含「第 N 轮」或占比「N%」，或末尾是耗时「Ns / NmNs」。
  * 正文最后一行碰巧长得像统计行才会误判，代价是那一行变小字，不影响内容。
  */
-export function splitStatsNote(content: string): { body: string; stats: string } {
-  const text = String(content ?? '');
-  const idx = text.lastIndexOf('\n');
-  const body = idx >= 0 ? text.slice(0, idx) : '';
-  const last = (idx >= 0 ? text.slice(idx + 1) : text).trim();
-  const looksStats =
-    last.length > 0 &&
-    last.includes(' · ') &&
-    (/第 \d+ 轮/.test(last) || /\d+%/.test(last) || /\d+(?:m\d+)?s$/.test(last));
-  if (!looksStats) return { body: text, stats: '' };
-  return { body, stats: last };
-}
+export const splitStatsNote = splitStatsTail;
 
 interface ToolGroup {
   kind: 'tools';
@@ -93,6 +83,8 @@ export interface RunCardRenderOptions {
    * 恰恰是不看工具过程的人唯一需要的信息。
    */
   changed?: { created: string[]; modified: string[] };
+  /** 话题内自动 @ 的 open_id 列表（卡片用 `<at id=...>` 语法）。 */
+  mentions?: string[];
 }
 
 /**
@@ -286,6 +278,11 @@ export function renderCard(state: RunState, options: RunCardRenderOptions = {}):
         { tag: 'column', width: 'auto', vertical_align: 'center', elements: [stopButton(options)] },
       ],
     });
+  }
+
+  // 话题内自动 @ 当事人；放在卡片最前面，确保提醒生效
+  if (options.mentions && options.mentions.length > 0) {
+    elements.push(markdown(options.mentions.map((id) => `<at id=${id}></at>`).join(' ')));
   }
 
   // 思考过程面板已按需求下线：同事看的是结论，逐字滚动的思考会把正文挤下去。

@@ -135,6 +135,16 @@ export interface AppPreferences {
    */
   runIdleTimeoutMinutes?: number;
   /**
+   * 进程重启后如何处理上一轮没跑完的 run：
+   *   off    —— 直接丢弃快照
+   *   notify —— 只发「被中断」，等人回「继续」
+   *   auto   —— 发通知后自动注入原需求继续跑（默认）
+   *
+   * auto 可能重复执行写操作：注入的是原需求，不包含中途进度；提示词会要求
+   * 先检查已完成部分。要严格安全就设 notify。
+   */
+  resumeInterruptedRuns?: 'off' | 'notify' | 'auto';
+  /**
    * Whether the bot only responds to messages that @-mention it in groups
    * (regular and topic groups). p2p is always unrestricted. Default true:
    * groups are quiet unless the user @bot. Set false to let any group
@@ -217,6 +227,15 @@ export function getMessageReplyMode(cfg: AppConfig): MessageReplyMode {
 /** Resolve the show-tool-calls preference with default fallback. */
 export function getShowToolCalls(cfg: AppConfig): boolean {
   return cfg.preferences?.showToolCalls !== false;
+}
+
+export type ResumeInterruptedRuns = 'off' | 'notify' | 'auto';
+
+/** 重启后中断任务的处理方式；默认 auto（与同事的 bridge 一致）。 */
+export function getResumeInterruptedRuns(cfg: AppConfig): ResumeInterruptedRuns {
+  const raw = cfg.preferences?.resumeInterruptedRuns;
+  if (raw === 'off' || raw === 'notify' || raw === 'auto') return raw;
+  return 'auto';
 }
 
 export function getCotMessages(cfg: AppConfig): CotMessagesMode {

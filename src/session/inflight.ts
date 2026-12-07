@@ -14,9 +14,18 @@ import { writeFileAtomicSync } from '../platform/atomic-write';
 export interface InflightEntry {
   scopeId: string;
   chatId: string;
+  chatType?: string;
+  /** 原 run 的 chat mode；自动继续时按它决定 topic/group/p2p。 */
+  chatMode?: 'p2p' | 'group' | 'topic';
   threadId?: string;
   messageId: string;
+  /** 中断通知里的短预览（80 字）。 */
   promptPreview: string;
+  /** 原用户需求（截断 4000 字），auto 继续时重新提交。旧快照没有这个字段。 */
+  prompt?: string;
+  /** 中断通知/自动继续要 @ 的发起人。旧快照没有这个字段。 */
+  senderId?: string;
+  senderName?: string;
   startedAt: string;
   sessionId?: string;
 }

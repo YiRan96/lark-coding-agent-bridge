@@ -1,5 +1,5 @@
 import type { NormalizedMessage } from '@larksuite/channel';
-import { realpath } from 'node:fs/promises';
+import { realpath, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createDefaultProfileConfig } from '../../../src/config/profile-schema.js';
@@ -96,7 +96,9 @@ describe('topic message quote handling', () => {
     expect(h.channel.fetchRawMessage).not.toHaveBeenCalled();
   });
 
-  it('treats messages with threadId as topic messages even when chat mode cache says group', async () => {
+  it('普通群里仍按线程回复，且不把线程根当引用注入', async () => {
+    // 普通群里的 threadId 只表示「回复在某个线程里」，不改变会话作用域（按人）；
+    // 线程根是结构锚点，不是用户引用。
     // The agent has to say something for a progress stream to exist at all —
     // see "does not open a progress stream when the agent produces no content".
     const h = await createHarness({
@@ -462,6 +464,48 @@ describe('merge_forward fetch failure', () => {
     expect(h.agent.runOptions).toHaveLength(1);
     expect(h.channel.sent).toHaveLength(0);
   });
+
+  it('重启后按 inflight 快照自动继续原任务', async () => {
+    const h = await createHarness({
+      chatMode: 'group',
+      agentEvents: [
+        { type: 'text', delta: '继续处理完成' },
+        { type: 'done', terminationReason: 'normal' },
+      ],
+    });
+    await writeFile(
+      join(h.tmp.profile, 'inflight.json'),
+      JSON.stringify({
+        entries: [
+          {
+            scopeId: 'oc_topic_chat',
+            chatId: 'oc_topic_chat',
+            chatType: 'group',
+            chatMode: 'group',
+            messageId: 'om_before_restart',
+            promptPreview: '处理登记表问题#263',
+            prompt: '处理登记表问题#263',
+            senderId: 'ou_user',
+            startedAt: new Date().toISOString(),
+          },
+        ],
+      }),
+      'utf8',
+    );
+
+    await startTestBridge({ ...h, profileDir: h.tmp.profile });
+
+    await waitFor(() => h.agent.runOptions.length === 1);
+    const prompt = h.agent.runOptions[0]?.prompt ?? '';
+    expect(prompt).toContain('自动继续');
+    expect(prompt).toContain('处理登记表问题#263');
+
+    const notice = h.channel.sent.find((item) =>
+      JSON.stringify(item.content).includes('被中断'),
+    );
+    expect(notice).toBeDefined();
+    expect(JSON.stringify(notice?.content)).toContain('ou_user');
+  });
 });
 
 async function createHarness(options: {
@@ -531,6 +575,7 @@ async function startTestBridge(h: {
   sessions: SessionStore;
   workspaces: WorkspaceStore;
   controls: ReturnType<typeof createControls>;
+  profileDir?: string;
 }): Promise<void> {
   const bridge = await startChannel({
     cfg: h.profileConfig,
@@ -538,6 +583,16 @@ async function startTestBridge(h: {
     sessions: h.sessions,
     workspaces: h.workspaces,
     controls: h.controls,
+    ...(h.profileDir
+      ? {
+          appPaths: {
+            profileDir: h.profileDir,
+            secretsFile: join(h.profileDir, 'secrets.enc'),
+            keystoreSaltFile: join(h.profileDir, 'keystore.salt'),
+            mediaDir: join(h.profileDir, 'media'),
+          },
+        }
+      : {}),
   });
   cleanups.push(() => bridge.disconnect());
 }

@@ -134,6 +134,11 @@ class ManagedProfile {
     return this.bridge?.channel.botIdentity?.name;
   }
 
+  /** 当前活跃 run 数；重启前排空用。 */
+  activeRunCount(): number {
+    return this.bridge?.activeRunCount() ?? 0;
+  }
+
   async bringUp(nowIso: string): Promise<void> {
     this.startedAt = nowIso;
     // Acquire sequentially, pushing as we go: if the app lock throws (e.g. the
@@ -243,6 +248,12 @@ class ManagedProfile {
   /** Connect-before-disconnect reconnect for this profile (e.g. after /account). */
   private async restart(): Promise<void> {
     if (this.restarting) return;
+    // 有任务在跑时不重启：外部 restart-silent.cmd 会先收到 exit 请求，
+    // 这里拦住 profile 级重连（/reconnect 已在自己的流程里 stopAll/wait）。
+    const active = this.bridge.activeRunCount();
+    if (active > 0) {
+      throw new Error(`还有 ${active} 个任务在运行，已取消重启；结束后再试`);
+    }
     this.restarting = true;
     let nextAppLock: AcquiredRuntimeLock | undefined;
     try {
@@ -278,6 +289,8 @@ class ManagedProfile {
         workspaces: this.workspaces,
         controls: nextControls,
         appPaths: nextRuntime.appPaths,
+        // 旧 bridge 在 disconnect 时会通知 inflight；新 bridge 不再重复
+        notifyInflightOnStart: false,
       });
       try {
         await this.bridge.disconnect();
@@ -328,6 +341,13 @@ export class Supervisor {
 
   isOnline(profile: string): boolean {
     return this.managed.has(profile);
+  }
+
+  /** 进程内所有 profile 的活跃 run 总数；控制文件拒绝重启时用。 */
+  activeRunCount(): number {
+    let total = 0;
+    for (const managed of this.managed.values()) total += managed.activeRunCount();
+    return total;
   }
 
   controlsFor(profile: string): Controls | undefined {

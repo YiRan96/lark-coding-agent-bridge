@@ -17,10 +17,12 @@ export type ChatMode = 'p2p' | 'group' | 'topic';
  *
  * On lookup failure (network / permission / unknown chatId) we **fall back
  * to 'group'** — that's the conservative default since it means "treat as
- * a normal chat, one session per chatId, no thread split". Doesn't crash.
+ * a normal chat, one session per sender, no thread split". Doesn't crash.
  */
 export class ChatModeCache {
   private readonly cache = new Map<string, ChatMode>();
+  /** 上次真正探测的时间。用来给「群被转成话题群」的重新探测限频。 */
+  private readonly probedAt = new Map<string, number>();
 
   async resolve(channel: LarkChannel, chatId: string): Promise<ChatMode> {
     const hit = this.cache.get(chatId);
@@ -28,6 +30,7 @@ export class ChatModeCache {
     try {
       const mode = await channel.getChatMode(chatId);
       this.cache.set(chatId, mode);
+      this.probedAt.set(chatId, Date.now());
       log.info('chat', 'mode-resolved', { chatId, mode });
       return mode;
     } catch (err) {
@@ -42,5 +45,17 @@ export class ChatModeCache {
 
   invalidate(chatId: string): void {
     this.cache.delete(chatId);
+    this.probedAt.delete(chatId);
+  }
+
+  /**
+   * 普通群里出现 threadId 是常态（机器人自己开的回复线程），每条都清缓存会让
+   * 每次消息多一次 chat.get。这里按最小间隔探测，足够发现「群被转成话题群」。
+   */
+  invalidateForThread(chatId: string, minIntervalMs = 5 * 60 * 1000): boolean {
+    const at = this.probedAt.get(chatId) ?? 0;
+    if (Date.now() - at < minIntervalMs) return false;
+    this.invalidate(chatId);
+    return true;
   }
 }

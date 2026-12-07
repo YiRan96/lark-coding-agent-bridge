@@ -68,9 +68,20 @@ export class WorkspaceStore {
     }
   }
 
-  cwdFor(chatId: string): string | undefined {
+  /**
+   * 取这个 scope 的工作目录。
+   *
+   * 旧的 /cd 存在 chatId 下；scope 改成 `chatId:user:<sender>` / `chatId:threadId`
+   * 之后直接查会查不到。这里按「具体 scope → chat 级设置」回退，避免升级后
+   * 每个人已有的 cwd 一次性失效。非 IM scope（doc:... 等）不做回退。
+   */
+  cwdFor(scopeId: string): string | undefined {
     this.reloadIfChanged();
-    return this.data.chats[chatId]?.cwd;
+    const direct = this.data.chats[scopeId]?.cwd;
+    if (direct || !scopeId.startsWith('oc_')) return direct;
+    const colon = scopeId.indexOf(':');
+    if (colon < 0) return undefined;
+    return this.data.chats[scopeId.slice(0, colon)]?.cwd;
   }
 
   setCwd(chatId: string, cwd: string): void {

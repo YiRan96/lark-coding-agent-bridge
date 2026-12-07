@@ -15,6 +15,7 @@ const started: string[] = [];
 const disconnected: string[] = [];
 let root: string;
 let sup: Supervisor;
+let activeRuns = 0;
 
 function app(id: string) {
   return { id, secret: '${APP_SECRET}', tenant: 'feishu' as const };
@@ -26,6 +27,9 @@ const stubStartChannel: any = async (deps: any) => {
   started.push(deps.appPaths.profile);
   return {
     channel: { botIdentity: { name: `bot-${deps.appPaths.profile}` } },
+    activeRunCount: () => activeRuns,
+    takeInflight: () => [],
+    notifyInterrupted: async () => {},
     disconnect: async () => {
       disconnected.push(deps.appPaths.profile);
     },
@@ -35,6 +39,7 @@ const stubStartChannel: any = async (deps: any) => {
 beforeEach(async () => {
   started.length = 0;
   disconnected.length = 0;
+  activeRuns = 0;
   root = await mkdtemp(join(tmpdir(), 'bridge-sup-'));
   roots.push(root);
   const configPath = join(root, 'config.json');
@@ -95,5 +100,16 @@ describe('Supervisor', () => {
     await sup.startProfile('claude');
     await sup.startProfile('claude');
     expect(started.filter((p) => p === 'claude')).toHaveLength(1);
+  });
+
+  it('refuses to restart while a run is active', async () => {
+    await sup.startProfile('claude');
+    activeRuns = 2;
+    await expect(sup.restartProfile('claude')).rejects.toThrow(/还有 2 个任务/);
+    expect(disconnected).not.toContain('claude');
+
+    activeRuns = 0;
+    await sup.restartProfile('claude');
+    expect(disconnected).toContain('claude');
   });
 });
