@@ -24,13 +24,13 @@ export class PendingQueue {
   private readonly map = new Map<string, PendingEntry>();
   private readonly blocked = new Set<string>();
   private readonly delayMs: number;
-  private readonly delayForScope: (scope: string) => number;
+  private readonly delayForScope: (scope: string, msg?: NormalizedMessage) => number;
   private readonly onFlush: FlushHandler;
 
   constructor(
     delayMs: number,
     onFlush: FlushHandler,
-    opts?: { delayForScope?: (scope: string) => number },
+    opts?: { delayForScope?: (scope: string, msg?: NormalizedMessage) => number },
   ) {
     this.delayMs = delayMs;
     this.delayForScope = opts?.delayForScope ?? (() => delayMs);
@@ -98,7 +98,10 @@ export class PendingQueue {
 
   private armTimer(scope: string): NodeJS.Timeout {
     // 话题内不做静默合批：连续追问应该逐条即时响应，而不是等一个静默窗口。
-    return setTimeout(() => this.flush(scope), this.delayForScope(scope));
+    // 判据用消息自带的 threadId，而不是 scope 里有没有冒号——任务 scope 同样是
+    // `chatId:anchor`，用冒号判断会把这些消息的合批也一起关掉。
+    const sample = this.map.get(scope)?.messages[0];
+    return setTimeout(() => this.flush(scope), this.delayForScope(scope, sample));
   }
 
   private flush(scope: string): void {

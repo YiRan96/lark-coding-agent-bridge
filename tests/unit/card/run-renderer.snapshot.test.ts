@@ -88,10 +88,26 @@ describe('run card renderer snapshots', () => {
   it('injects signed bridge callback values for managed run controls', () => {
     const card = renderCard(initialState, {
       signCallback: (action) => `token-for-${action}`,
-    }) as {
-      body?: { elements?: Array<{ tag?: string; behaviors?: Array<{ value?: Record<string, unknown> }> }> };
+    });
+    // 「终止」按钮嵌在顶部的 column_set 里，不能只看 body.elements 第一层
+    const findTag = (node: unknown, tag: string): { behaviors?: Array<{ value?: Record<string, unknown> }> } | undefined => {
+      if (!node || typeof node !== 'object') return undefined;
+      const record = node as Record<string, unknown>;
+      if (record.tag === tag) return record as { behaviors?: Array<{ value?: Record<string, unknown> }> };
+      for (const child of Object.values(record)) {
+        if (Array.isArray(child)) {
+          for (const item of child) {
+            const hit = findTag(item, tag);
+            if (hit) return hit;
+          }
+        } else if (child && typeof child === 'object') {
+          const hit = findTag(child, tag);
+          if (hit) return hit;
+        }
+      }
+      return undefined;
     };
-    const button = card.body?.elements?.find((element) => element.tag === 'button');
+    const button = findTag(card, 'button');
 
     expect(button?.behaviors?.[0]?.value).toEqual({
       cmd: 'stop',

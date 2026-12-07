@@ -1,0 +1,58 @@
+import { describe, expect, it } from 'vitest';
+import { changedFiles, changeSummary } from '../../../src/card/run-renderer';
+import type { ToolEntry } from '../../../src/card/run-state';
+
+function tool(name: string, input: unknown): ToolEntry {
+  return { id: `${name}-1`, name, input, status: 'done' };
+}
+
+function contentOf(summary: object | undefined): string {
+  return (summary as { content?: string } | undefined)?.content ?? '';
+}
+
+describe('changeSummary', () => {
+  it('提示被截掉的文件数，而不是只列前 15 个', () => {
+    const modified = Array.from({ length: 20 }, (_, i) => `/repo/src/file-${i}.ts`);
+    const text = contentOf(changeSummary({ created: [], modified }, 'done'));
+    expect(text).toContain('本次改动 20 个文件');
+    expect(text).toContain('另有 5 个');
+  });
+
+  it('没有记录到改动时说清楚，而不是断言没改', () => {
+    const text = contentOf(changeSummary({ created: [], modified: [] }, 'done'));
+    expect(text).toContain('没有记录到文件改动');
+  });
+
+  it('运行中不提前下结论', () => {
+    expect(changeSummary({ created: [], modified: [] }, 'running')).toBeUndefined();
+  });
+
+  it('Write 标为写入，不谎称新建', () => {
+    const text = contentOf(changeSummary({ created: ['/repo/src/new.ts'], modified: [] }, 'done'));
+    expect(text).toContain('（写入）');
+  });
+});
+
+describe('changedFiles', () => {
+  it('识别 Edit / MultiEdit / Write 并过滤临时产物', () => {
+    const result = changedFiles([
+      tool('Edit', { file_path: '/repo/src/a.ts' }),
+      tool('MultiEdit', { file_path: '/repo/src/b.ts' }),
+      tool('Write', { file_path: '/repo/src/c.ts' }),
+      tool('Write', { file_path: '/repo/.temp/probe.mjs' }),
+      tool('Write', { file_path: '/repo/node_modules/x/index.js' }),
+      tool('Bash', { command: 'echo hi' }),
+    ]);
+    expect(result.modified).toEqual(['/repo/src/a.ts', '/repo/src/b.ts']);
+    expect(result.created).toEqual(['/repo/src/c.ts']);
+  });
+
+  it('同一文件先 Write 后 Edit 按修改算', () => {
+    const result = changedFiles([
+      tool('Write', { file_path: '/repo/src/a.ts' }),
+      tool('Edit', { file_path: '/repo/src/a.ts' }),
+    ]);
+    expect(result.created).toEqual([]);
+    expect(result.modified).toEqual(['/repo/src/a.ts']);
+  });
+});

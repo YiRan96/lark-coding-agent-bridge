@@ -54,6 +54,8 @@ export type StartRunFlowResult =
       execution: RunExecution;
       policy: RunPolicyAllow;
       cwdRealpath: string;
+      /** 在进程池里排队的时间（毫秒），0 表示没排队。卡片会据此解释「刚才在等什么」。 */
+      queueWaitMs: number;
       resumeFrom?: string;
     }
   | {
@@ -182,6 +184,7 @@ export async function startRunFlow(input: StartRunFlowInput): Promise<StartRunFl
     execution,
     policy,
     cwdRealpath: workspace.cwdRealpath,
+    queueWaitMs: execution.queueWaitMs,
     ...(resumeFrom ? { resumeFrom } : {}),
   };
 }

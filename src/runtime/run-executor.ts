@@ -37,6 +37,13 @@ export interface RunExecution {
   scopeId: string;
   run: AgentRun;
   handle: RunHandle;
+  /**
+   * 在进程池里排队等了多久（毫秒）。0 表示没排队。
+   *
+   * 这个值本来就只进了日志；但用户体感上「发出去半天没动静」最难受，
+   * 而真正的原因是池满了在排队——把它带给卡片，用户才知道刚才在等什么。
+   */
+  queueWaitMs: number;
   subscribe(): AsyncIterable<AgentEvent>;
   stop(): Promise<void>;
 }
@@ -192,6 +199,7 @@ export class RunExecutor {
       scopeId: input.scopeId,
       run,
       handle,
+      queueWaitMs,
       subscribe: () => fanout.subscribe(),
       stop: async () => {
         handle.interrupted = true;

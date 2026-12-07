@@ -19,7 +19,7 @@ import { APPROVAL_TIMEOUT_MS, requestBridgeApproval, type ApprovalChannel } from
 import { handleCardAction } from '../card/dispatcher';
 import { CallbackAuth } from '../card/callback-auth';
 import { CallbackNonceStore } from '../card/callback-store';
-import { renderCard } from '../card/run-renderer';
+import { changedFiles, renderCard } from '../card/run-renderer';
 import { MAX_CARD_BLOCK_BYTES, MAX_CARD_FINAL_BYTES, truncateByBytes } from '../card/truncate';
 import {
   finalizeIfRunning,
@@ -49,7 +49,7 @@ import {
 } from '../media/attachment';
 import { canUseDm, canUseGroup, requireMentionForChat } from '../policy/access';
 import { memberOf } from './access';
-import { isTaskTurn, markTaskActive, markTaskDone } from './topic-rules';
+import { isExplicitNewTask, isTaskTurn, rememberTaskRoute, taskScopeFor } from './topic-rules';
 import { MeetingManager } from '../meeting/manager';
 import type { VcRequestClient } from '../meeting/api';
 import { attachMeetingAgent, summarizeEndedMeeting } from '../meeting/orchestrator';
@@ -93,6 +93,8 @@ import {
 const DEBOUNCE_MS = 200;
 const STREAM_TERMINAL_GRACE_MS = 3000;
 const REACTION_CLEANUP_GRACE_MS = 1000;
+/** 运行中卡片的定时重绘间隔：让「已 M:SS」在长时间工具调用期间也继续走。 */
+const CARD_REFRESH_MS = 10_000;
 
 /**
  * 危险动作分两档，判定全部在本地完成（中控台不启动也照样生效）：
@@ -441,8 +443,9 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
       }
     });
     },
-    // 话题内（scope 含冒号）不设静默窗口，追问逐条即时响应。
-    { delayForScope: (scope) => (scope.includes(':') ? 0 : DEBOUNCE_MS) },
+    // 话题内（消息带 threadId）不设静默窗口，追问逐条即时响应；
+    // 群顶层任务仍然走消抖，连发几段需求要合成一轮。
+    { delayForScope: (_scope, msg) => (msg?.threadId ? 0 : DEBOUNCE_MS) },
   );
 
   // Counter for stdout reconnect escalation; reset on `reconnected`.
@@ -822,9 +825,32 @@ async function intakeMessage(deps: IntakeDeps): Promise<void> {
       threadId,
     });
   }
+  // 群顶层消息若开启新任务，给它独立的会话作用域。
+  //
+  // 为什么必须在这里改而不是只改回复方式：`wantThread` 只控制回复发到哪，
+  // 而 scope 在这一行就定死了。以前即使开了话题，session 仍挂在 chatId 上，
+  // 群照样被一个 run 占满，别人还是会被 run-already-active 挡住——
+  // 「开了话题却不能并行」就是这么来的。
+  //
+  // 只有「没有可续接的任务」或用户明说「换个话题」才开新 scope。同一个人
+  // 后续的消息一律接回上一条任务的 session：任务结束后也保留这个映射，
+  // 否则每轮都会新开 session，上下文直接丢掉。
+  // 私聊没有话题可开，始终用 chatId 作为唯一会话。
+  const messageText = String(msg.content ?? '');
+  const topLevelGroup = msg.chatType !== 'p2p' && chatMode !== 'topic' && !threadId;
+  const priorTaskScope = topLevelGroup ? taskScopeFor(msg.chatId, msg.senderId) : undefined;
+  const startNewTask =
+    topLevelGroup &&
+    (isExplicitNewTask(messageText) || (!priorTaskScope && isTaskTurn(messageText)));
+  // 锚点必须是**本条**消息 ID：回复时指定 reply_in_thread，飞书会把被回复的
+  // 那条消息（也就是本条）作为话题根，后续消息的 thread_id 正好等于它。
+  // 用 rootId 反而会让锚点指向引用目标，和线程根对不上，话题内的追问会落到别的会话。
+  const taskAnchor = startNewTask ? msg.messageId : undefined;
   const scope = chatMode === 'topic' && threadId
     ? `${msg.chatId}:${threadId}`
-    : msg.chatId;
+    : taskAnchor
+      ? `${msg.chatId}:${taskAnchor}`
+      : priorTaskScope ?? msg.chatId;
   log.info('intake', 'enter', {
     scope,
     chatType: msg.chatType,
@@ -940,6 +966,9 @@ async function intakeMessage(deps: IntakeDeps): Promise<void> {
     }
   }
 
+  // 确认这条消息真的会进入队列（不是命令、没有被 @ 策略丢掉）后再记路线，
+  // 否则「没 @ 机器人的长消息」也会留下一个永远没人用到的会话锚点。
+  if (startNewTask) rememberTaskRoute(msg.chatId, msg.senderId, scope);
   const size = pending.push(scope, emsg);
   log.info('intake', 'queued', { scope, queueSize: size, debounceMs: DEBOUNCE_MS });
 }
@@ -1249,14 +1278,28 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
   // topic discussion breaks visually.
   // 群顶层 @ 消息先本地判一次要不要开话题：私聊不开，话题内的消息继续跟话题，
   // 只有命中任务特征才新开。判定只读本地状态文件，中控台不在线也照常工作。
+  // 私聊不开话题；已经在话题里的一律跟话题；群顶层则看这条消息本身是不是任务，
+  // 或者这个人是否已有可续接的任务——追问也要落到同一个话题/会话里。
+  //
+  // 回复目标必须用**任务锚点**而不是当前消息：话题根就是锚点，后续消息的
+  // thread_id 才会等于 scope 的后半段。用当前消息另开话题，会让线程里的
+  // 追问落到另一个会话，上下文又断了。
+  const priorTaskScope =
+    lastMsg.chatType === 'p2p' ? undefined : taskScopeFor(lastMsg.chatId, lastMsg.senderId);
+  // 只认「这条批次的 scope 自己的锚点」：批处理期间用户若已开了新任务，
+  // 路线会指向新 scope，拿它当回复目标会把这一轮塞进错误的线程。
+  const taskAnchor =
+    priorTaskScope === scope && !lastMsg.threadId
+      ? scope.slice(lastMsg.chatId.length + 1)
+      : undefined;
   const wantThread =
     lastMsg.chatType === 'p2p'
       ? false
       : Boolean(lastMsg.threadId)
         ? true
-        : isTaskTurn(String(lastMsg.content ?? ''), scope, lastMsg.senderId);
+        : Boolean(taskAnchor) || isTaskTurn(String(lastMsg.content ?? ''));
   const sendOpts = {
-    replyTo: lastMsg.messageId,
+    replyTo: taskAnchor || lastMsg.messageId,
     ...(wantThread ? { replyInThread: true } : {}),
   };
   log.info('flush', 'reply-target', {
@@ -1328,6 +1371,8 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
   }
 
   const { execution, cwdRealpath: cwd } = flow;
+  // 进度行里的「已 M:SS」从这个时间点起算，和 inflight 记录的 startedAt 对齐
+  const runStartedAt = Date.now();
   activePolicyFingerprints.set(scope, flow.policy.policyFingerprint);
   // 从这一刻起 run 真正开始；进程若在跑完前消失，下个进程会把这条提示回原会话。
   inflight?.start({
@@ -1408,27 +1453,41 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
     if (getShowToolCalls(controls.cfg)) return state;
     return { ...state, blocks: state.blocks.filter((b) => b.kind !== 'tool') };
   };
-  const cardRenderOptions = callbackAuth
-    ? {
-        senderId: firstMsg.senderId,
-        signCallback: (action: string) =>
-          callbackAuth.sign({
-            runId: execution.runId,
-            scope,
-            chatId,
-            operatorOpenId: firstMsg.senderId,
-            action,
-            policyFingerprint: flow.policy.policyFingerprint,
-            ttlMs: 24 * 60 * 60 * 1000,
-          }),
-      }
-    : {};
+  const cardRenderOptions = {
+    ...(callbackAuth
+      ? {
+          senderId: firstMsg.senderId,
+          signCallback: (action: string) =>
+            callbackAuth.sign({
+              runId: execution.runId,
+              scope,
+              chatId,
+              operatorOpenId: firstMsg.senderId,
+              action,
+              policyFingerprint: flow.policy.policyFingerprint,
+              ttlMs: 24 * 60 * 60 * 1000,
+            }),
+        }
+      : {}),
+    // 排队时长：池满时用户等的那几秒完全没有反馈，标题里说一句「排了 N 秒」比沉默好
+    queueWaitMs: flow.queueWaitMs,
+    // 进度行显示「第 N 步 · 已 M:SS」，这两个数会跳动，用户才知道它在干活
+    startedAt: runStartedAt,
+  };
 
   // 群聊卡片里的纯文本 @名字 不会触发飞书提醒，渲染前按群成员名单补成真实 at。
   // getChatMembers 有 SDK 缓存，逐帧渲染不会每次都打接口。
   const resolveMentions = firstMsg.chatType === 'group';
   const renderCardWithMentions = async (state: RunState): Promise<object> => {
-    const card = renderCard(clampStateForReply(filterForPrefs(state)), cardRenderOptions);
+    // 改动文件必须在 filterForPrefs **之前**取：showToolCalls=false 时工具块会被
+    // 整块过滤掉，之后渲染器就再也看不出这一轮动了哪些文件了。
+    const allTools = state.blocks.flatMap((b) => (b.kind === 'tool' ? [b.tool] : []));
+    const card = renderCard(clampStateForReply(filterForPrefs(state)), {
+      ...cardRenderOptions,
+      changed: changedFiles(allTools),
+      // 步数同样要在过滤前算：showToolCalls=false 时工具块会被删掉
+      stepCount: allTools.length,
+    });
     return resolveMentions ? resolveMentionsInCard(channel, chatId, card) : card;
   };
 
@@ -1440,8 +1499,6 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
   // 用户至少能确认消息已经被收到，不会因为「没动静」重复发送。
   const reactionPromise = addWorkingReaction(channel, lastMsg.messageId);
   let finalTerminal: RunState['terminal'] = 'done';
-  // 记下「这个 scope 有任务在跑」：同一人追问时据此判断要不要留在话题里
-  markTaskActive(scope, firstMsg.senderId);
 
   try {
     if (cotEnabled) {
@@ -1535,6 +1592,7 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
             await cardCtrl.update(await renderCardWithMentions(state));
           }
         },
+        { refreshMs: CARD_REFRESH_MS },
       );
       try {
         await awaitRenderAwareStream({
@@ -1664,7 +1722,7 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
     log.fail('stream', err);
   } finally {
     activePolicyFingerprints.delete(scope);
-    markTaskDone(scope);
+    // 任务路线不在这里清：追问要接回同一个 session，由 12 小时 TTL 自然过期。
     // 被 /stop、重连或进程关闭打断的 run 保留快照：下个进程要通知用户这一轮没跑完。
     // 用 string 比较：TS 的控制流收窄在这里只看到初始化值 'done'。
     if ((finalTerminal as string) !== 'interrupted') inflight?.done(scope);
@@ -2016,10 +2074,22 @@ async function processAgentStream(
   idleTimeoutMs: number | undefined,
   recordSession: (event: AgentEvent) => void,
   flush: (state: RunState) => Promise<void>,
+  opts: { refreshMs?: number } = {},
 ): Promise<RunState> {
   const runStart = Date.now();
   let state: RunState = initialState;
-
+  // 进度行里的「已 M:SS」不能只在事件到达时更新：一次构建/安装在跑时事件为零，
+  // 时间会冻在原地，恰好是用户最需要确认「它还活着」的时候。按固定间隔重绘一次。
+  let refreshTimer: NodeJS.Timeout | undefined;
+  let flushing = false;
+  const flushState = async (next: RunState): Promise<void> => {
+    flushing = true;
+    try {
+      await flush(next);
+    } finally {
+      flushing = false;
+    }
+  };
   // Idle watchdog: claude going silent for `idleTimeoutMs` is treated as
   // "presumed hung", we stop() and surface a timeout marker on the card.
   //
@@ -2056,7 +2126,17 @@ async function processAgentStream(
   // agent 进程刚拉起就先建卡：原版要等首个非 system 事件才 flush，而首个正文
   // 要等模型首 token（实测 2-6 秒），用户会以为 bot 没收到消息。
   // 如果这一轮最终没有正文，空卡会被 recallIfEmptyStreamedReply 撤回，不会留在会话里。
-  await flush(state);
+  await flushState(state);
+
+  // 首帧成功后再起定时器：首帧抛错时不必再清一个从未生效的 interval。
+  if (opts.refreshMs) {
+    refreshTimer = setInterval(() => {
+      if (flushing || state.terminal !== 'running') return;
+      void flushState(state).catch((err) => {
+        log.warn('card', 'refresh-failed', { err: String(err) });
+      });
+    }, opts.refreshMs);
+  }
 
   try {
     for await (const evt of events) {
@@ -2102,7 +2182,7 @@ async function processAgentStream(
       if (state.footer !== prevFooter || state.terminal !== prevTerminal) {
         log.info('card', 'transition', { footer: state.footer, terminal: state.terminal });
       }
-      await flush(state);
+      await flushState(state);
       // Stop iterating as soon as we have a terminal state. Some claude
       // versions don't close stdout immediately after the result event, which
       // would leave the for-await waiting forever otherwise.
@@ -2110,6 +2190,7 @@ async function processAgentStream(
     }
   } finally {
     if (timer) clearTimeout(timer);
+    if (refreshTimer) clearInterval(refreshTimer);
   }
 
   // If state already reached a terminal event (done/error/etc.) before the
@@ -2127,7 +2208,7 @@ async function processAgentStream(
   }
   log.info('card', 'final', { scope, terminal: state.terminal, interrupted: handle.interrupted });
   reportMetric('run_e2e_ms', Date.now() - runStart, { terminal: state.terminal });
-  await flush(state);
+  await flushState(state);
   if (handle.interrupted) {
     await handle.run.stop();
   }
