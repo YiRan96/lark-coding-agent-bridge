@@ -1,18 +1,8 @@
+import { PROGRESS_PARAGRAPHS } from '../core/reply-text';
 import { maskEmails } from './mask-email';
 import type { Block, RunState, ToolEntry } from './run-state';
 import { toolHeaderText } from './tool-render';
 import { MAX_TEXT_BYTES, truncateByBytes } from './truncate';
-
-/**
- * 进度提示（⏳ / 「还在跑」）留在正文开头会把会话列表的预览占住：
- * 结果出来后开头若还是「还在跑」，就分不清这一轮跑完没有。
- * 所以把这些段落抽出来，统一放到消息最上面的状态行。
- */
-const PROGRESS_PARAGRAPHS = new Set([
-  '⏳',
-  '（还在跑，这一步比较慢，不用重复发）',
-  '（这一步在跑工具，需要点时间，稍等一下～结果我会接着发在这里）',
-]);
 
 function splitProgressText(content: string): { text: string; progress: string[] } {
   const kept: string[] = [];

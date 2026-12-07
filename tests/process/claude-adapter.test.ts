@@ -24,7 +24,10 @@ describe('ClaudeAdapter process contract', () => {
 
   it('spawns a fresh run with stream-json, verbose, permission mode, and bridge prompt args', async () => {
     const fake = await createFakeClaude({
-      lines: [{ type: 'result', session_id: 'sess-fresh' }],
+      lines: [
+        { type: 'assistant', message: { content: [{ type: 'text', text: 'hi there' }] } },
+        { type: 'result', session_id: 'sess-fresh' },
+      ],
     });
     cleanup.push(fake.dir);
 
@@ -37,6 +40,7 @@ describe('ClaudeAdapter process contract', () => {
 
     expect(run.runId).toBe('run-fresh');
     expect(await collect(run.events)).toEqual([
+      { type: 'text', delta: 'hi there' },
       { type: 'done', sessionId: 'sess-fresh', terminationReason: 'normal' },
     ]);
     const record = await readRecord(fake.recordPath);
@@ -68,7 +72,10 @@ describe('ClaudeAdapter process contract', () => {
 
   it('injects the active bridge profile env into spawned runs', async () => {
     const fake = await createFakeClaude({
-      lines: [{ type: 'result', session_id: 'sess-profile' }],
+      lines: [
+        { type: 'assistant', message: { content: [{ type: 'text', text: 'ok' }] } },
+        { type: 'result', session_id: 'sess-profile' },
+      ],
     });
     cleanup.push(fake.dir);
     const rootDir = join(fake.dir, 'channel-home');
@@ -105,7 +112,10 @@ describe('ClaudeAdapter process contract', () => {
 
   it('passes resume and model after the base CLI contract', async () => {
     const fake = await createFakeClaude({
-      lines: [{ type: 'result', session_id: 'sess-resumed' }],
+      lines: [
+        { type: 'assistant', message: { content: [{ type: 'text', text: 'continued' }] } },
+        { type: 'result', session_id: 'sess-resumed' },
+      ],
     });
     cleanup.push(fake.dir);
 
@@ -118,6 +128,7 @@ describe('ClaudeAdapter process contract', () => {
     });
 
     expect(await collect(run.events)).toEqual([
+      { type: 'text', delta: 'continued' },
       { type: 'done', sessionId: 'sess-resumed', terminationReason: 'normal' },
     ]);
     const record = await readRecord(fake.recordPath);
@@ -184,7 +195,10 @@ describe('ClaudeAdapter process contract', () => {
 
   it('waits for post-done process exit before stop fallback is needed', async () => {
     const fake = await createFakeClaude({
-      lines: [{ type: 'result', session_id: 'sess-tail' }],
+      lines: [
+        { type: 'assistant', message: { content: [{ type: 'text', text: 'tail done' }] } },
+        { type: 'result', session_id: 'sess-tail' },
+      ],
       exitDelayMs: 150,
     });
     cleanup.push(fake.dir);
@@ -196,6 +210,10 @@ describe('ClaudeAdapter process contract', () => {
     });
     const iterator = run.events[Symbol.asyncIterator]();
 
+    expect(await iterator.next()).toEqual({
+      done: false,
+      value: { type: 'text', delta: 'tail done' },
+    });
     expect(await iterator.next()).toEqual({
       done: false,
       value: { type: 'done', sessionId: 'sess-tail', terminationReason: 'normal' },
