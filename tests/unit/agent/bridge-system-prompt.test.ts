@@ -39,6 +39,18 @@ describe('bridge system prompt bot collaboration rules', () => {
   });
 });
 
+describe('bridge system prompt browser pool retention rules', () => {
+  it('keeps the Playwright window and claim across rounds when a manual login is pending', () => {
+    expect(BRIDGE_SYSTEM_PROMPT).toContain('不要在本轮收尾关闭浏览器');
+    expect(BRIDGE_SYSTEM_PROMPT).toContain('pw-lock release');
+  });
+
+  it('treats missing playwright tools as a reconnect, not a closed window', () => {
+    expect(BRIDGE_SYSTEM_PROMPT).toContain('不代表窗口被关');
+    expect(BRIDGE_SYSTEM_PROMPT).toContain('mcp__playwright-*');
+  });
+});
+
 describe('buildBridgeSystemPrompt', () => {
   it('returns the base prompt unchanged when no identity is available', () => {
     expect(buildBridgeSystemPrompt(undefined)).toBe(BRIDGE_SYSTEM_PROMPT);
