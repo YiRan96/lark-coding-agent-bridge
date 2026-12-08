@@ -60,6 +60,11 @@ interface TextGroup {
 }
 type Group = ToolGroup | TextGroup;
 
+export interface TodoProgress {
+  done: number;
+  total: number;
+}
+
 export interface RunCardRenderOptions {
   signCallback?: (action: string) => string;
   /** 发起这一轮的人；按钮回调靠它判断「谁能点终止」。 */
@@ -69,12 +74,12 @@ export interface RunCardRenderOptions {
   /** 这一轮开始执行的时间戳。用来在进度行里显示「已跑多久」，让它看起来在动。 */
   startedAt?: number;
   /**
-   * 已执行到第几步。
+   * 最近一次 TodoWrite 的完成度。
    *
    * 必须在 `filterForPrefs` **之前**算好传进来：showToolCalls=false 时工具块
-   * 会被整块过滤掉，渲染器再数 `state.blocks` 就永远是 0。
+   * 会被整块过滤掉，渲染器就再也看不到那条 TodoWrite 了。
    */
-  stepCount?: number;
+  todo?: TodoProgress;
   /**
    * 本轮改动过的文件。
    *
@@ -105,6 +110,27 @@ const IGNORED_FILE_RE = /(?:^|\/)(?:\.DS_Store|Thumbs\.db)$|\.(?:log|tmp|lock|sw
 export function isIgnoredPath(fullPath: string): boolean {
   const rel = repoRelative(fullPath);
   return IGNORED_DIR_RE.test(rel) || IGNORED_FILE_RE.test(rel);
+}
+
+/**
+ * 从最近一次 TodoWrite 取任务完成度。
+ *
+ * 步数只增不减、没有分母，用户无法据此判断还剩多少；todo 列表自带
+ * 「已完成 / 总数」，是模型当前真实计划的完成度。TodoWrite 每次传完整
+ * 列表，所以只认最后一条，不累加历史调用。
+ */
+export function todoProgress(tools: ToolEntry[]): TodoProgress | undefined {
+  for (let i = tools.length - 1; i >= 0; i -= 1) {
+    const tool = tools[i];
+    if (!tool || tool.name !== 'TodoWrite') continue;
+    const todos = (tool.input as { todos?: unknown } | undefined)?.todos;
+    if (!Array.isArray(todos) || todos.length === 0) return undefined;
+    const done = todos.filter(
+      (t) => (t as { status?: unknown } | undefined)?.status === 'completed',
+    ).length;
+    return { done, total: todos.length };
+  }
+  return undefined;
 }
 
 /**
@@ -273,7 +299,7 @@ export function renderCard(state: RunState, options: RunCardRenderOptions = {}):
           width: 'weighted',
           weight: 1,
           vertical_align: 'center',
-          elements: [footerStatus(state, options.startedAt, options.stepCount)],
+          elements: [footerStatus(state, options.startedAt, options.todo)],
         },
         { tag: 'column', width: 'auto', vertical_align: 'center', elements: [stopButton(options)] },
       ],
@@ -509,15 +535,15 @@ function formatElapsed(ms: number): string {
  * 原来只有「正在调用工具...」六个字，一个复杂问题跑 21 步、3 分钟，这行字
  * 从头到尾不变——用户看不出它是在干活还是卡死了，体感就是「怎么这么慢」。
  *
- * 所以补两个会跳动的数字：第几步、已经跑了多久。**不显示工具名**：
- * 产品不需要知道调的是 Read 还是 Grep，只需要知道它还在动。
+ * 现在给两个会跳动的信号：多久、todo 完成到几项。**不显示步数和工具名**：
+ * 步数只增不减、没有分母，用户读不出进度，只能读出「怎么跑了这么多」；
+ * 工具名对产品也没有意义，他们只需要知道它还在动、还剩多少。
  */
-function footerStatus(state: RunState, startedAt?: number, stepCount?: number): object {
+function footerStatus(state: RunState, startedAt?: number, todo?: TodoProgress): object {
   const status = state.footer ?? 'thinking';
   if (status === 'tool_running') {
-    const step = stepCount ?? state.blocks.filter((b) => b.kind === 'tool').length;
     const bits: string[] = [];
-    if (step > 0) bits.push(`第 ${step} 步`);
+    if (todo) bits.push(`${todo.done}/${todo.total} 项`);
     if (startedAt) bits.push(`已 ${formatElapsed(Date.now() - startedAt)}`);
     return noteMd(`🧰 正在处理${bits.length > 0 ? ` · ${bits.join(' · ')}` : '...'}`);
   }

@@ -19,7 +19,7 @@ import { APPROVAL_TIMEOUT_MS, requestBridgeApproval, type ApprovalChannel } from
 import { handleCardAction } from '../card/dispatcher';
 import { CallbackAuth } from '../card/callback-auth';
 import { CallbackNonceStore } from '../card/callback-store';
-import { changedFiles, renderCard } from '../card/run-renderer';
+import { changedFiles, renderCard, todoProgress } from '../card/run-renderer';
 import { MAX_CARD_BLOCK_BYTES, MAX_CARD_FINAL_BYTES, truncateByBytes } from '../card/truncate';
 import {
   finalizeIfRunning,
@@ -1601,7 +1601,7 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
       : {}),
     // 排队时长：池满时用户等的那几秒完全没有反馈，标题里说一句「排了 N 秒」比沉默好
     queueWaitMs: flow.queueWaitMs,
-    // 进度行显示「第 N 步 · 已 M:SS」，这两个数会跳动，用户才知道它在干活
+    // 进度行显示「已 M:SS」（有 todo 时带完成度），这两个数会跳动，用户才知道它在干活
     startedAt: runStartedAt,
     // 话题内/群顶层任务自动 @ 管理员、本轮发送人和话题参与者
     mentions: autoMentionIds,
@@ -1617,8 +1617,8 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
     const card = renderCard(clampStateForReply(filterForPrefs(state)), {
       ...cardRenderOptions,
       changed: changedFiles(allTools),
-      // 步数同样要在过滤前算：showToolCalls=false 时工具块会被删掉
-      stepCount: allTools.length,
+      // todo 完成度同样要在过滤前算：showToolCalls=false 时工具块会被删掉
+      todo: todoProgress(allTools),
     });
     return resolveMentions ? resolveMentionsInCard(channel, chatId, card) : card;
   };

@@ -9,7 +9,7 @@ exports[`run card renderer snapshots > collapses consecutive tools while preserv
           {
             "elements": [
               {
-                "content": "🧰 正在处理 · 第 3 步",
+                "content": "🧰 正在处理...",
                 "tag": "markdown",
                 "text_size": "notation",
               },
@@ -551,7 +551,7 @@ exports[`run card renderer snapshots > renders tool running, done, and error sta
           {
             "elements": [
               {
-                "content": "🧰 正在处理 · 第 1 步",
+                "content": "🧰 正在处理...",
                 "tag": "markdown",
                 "text_size": "notation",
               },

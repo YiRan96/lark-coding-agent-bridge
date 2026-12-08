@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import { changedFiles, changeSummary } from '../../../src/card/run-renderer';
+import { changedFiles, changeSummary, renderCard, todoProgress } from '../../../src/card/run-renderer';
+import { initialState, reduce } from '../../../src/card/run-state';
 import type { ToolEntry } from '../../../src/card/run-state';
 
 function tool(name: string, input: unknown): ToolEntry {
@@ -54,5 +55,48 @@ describe('changedFiles', () => {
     ]);
     expect(result.created).toEqual([]);
     expect(result.modified).toEqual(['/repo/src/a.ts']);
+  });
+});
+
+describe('todoProgress', () => {
+  const todo = (items: Array<'pending' | 'in_progress' | 'completed'>) =>
+    tool('TodoWrite', { todos: items.map((status, i) => ({ content: `t${i}`, status })) });
+
+  it('取最后一次 TodoWrite 的完成度，不累加历史调用', () => {
+    const result = todoProgress([
+      todo(['completed', 'pending']),
+      todo(['completed', 'completed', 'in_progress']),
+    ]);
+    expect(result).toEqual({ done: 2, total: 3 });
+  });
+
+  it('没有 TodoWrite 时不显示', () => {
+    expect(todoProgress([tool('Read', { file_path: '/repo/a.ts' })])).toBeUndefined();
+  });
+
+  it('空列表或结构对不上时不猜', () => {
+    expect(todoProgress([tool('TodoWrite', { todos: [] })])).toBeUndefined();
+    expect(todoProgress([tool('TodoWrite', {})])).toBeUndefined();
+  });
+});
+
+describe('进度行', () => {
+  it('用 todo 完成度替代步数', () => {
+    const state = reduce(initialState, {
+      type: 'tool_use',
+      id: 'tool-1',
+      name: 'TodoWrite',
+      input: {
+        todos: [
+          { content: 'a', status: 'completed' },
+          { content: 'b', status: 'pending' },
+        ],
+      },
+    });
+    const json = JSON.stringify(
+      renderCard(state, { todo: { done: 1, total: 2 }, startedAt: Date.now() }),
+    );
+    expect(json).toContain('1/2 项');
+    expect(json).not.toContain('第 1 步');
   });
 });
