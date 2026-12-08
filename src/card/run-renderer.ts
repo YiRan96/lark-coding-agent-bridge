@@ -88,6 +88,10 @@ export interface RunCardRenderOptions {
    */
   phase?: string;
   /**
+   * 动作短语后面追加的对象（文件名）。只对文件类工具给值，命令类工具不展示参数。
+   */
+  detail?: string;
+  /**
    * 本轮改动过的文件。
    *
    * 必须在 `filterForPrefs` **之前**算好传进来：showToolCalls=false 时工具块会被
@@ -151,6 +155,18 @@ const TOOL_PHASES: Record<string, string> = {
 export function toolPhase(tools: ToolEntry[]): string | undefined {
   const tool = tools[tools.length - 1];
   return tool ? TOOL_PHASES[tool.name] : undefined;
+}
+
+/** 能安全展示操作对象的文件类工具。Bash 等命令类工具不展示参数（可能含凭据）。 */
+const FILE_TOOLS = new Set(['Read', 'Edit', 'MultiEdit', 'Write', 'NotebookEdit']);
+
+/** 最近一次文件操作的文名（只取 basename，完整路径对进度行没意义）。 */
+export function toolDetail(tools: ToolEntry[]): string | undefined {
+  const tool = tools[tools.length - 1];
+  if (!tool || !FILE_TOOLS.has(tool.name)) return undefined;
+  const input = tool.input as { file_path?: unknown } | undefined;
+  if (typeof input?.file_path !== 'string') return undefined;
+  return input.file_path.split(/[\\/]/).pop() || undefined;
 }
 
 /**
@@ -340,7 +356,7 @@ export function renderCard(state: RunState, options: RunCardRenderOptions = {}):
           width: 'weighted',
           weight: 1,
           vertical_align: 'center',
-          elements: [footerStatus(state, options.startedAt, options.todo, options.phase)],
+          elements: [footerStatus(state, options.startedAt, options.todo, options.phase, options.detail)],
         },
         { tag: 'column', width: 'auto', vertical_align: 'center', elements: [stopButton(options)] },
       ],
@@ -578,7 +594,8 @@ function formatElapsed(ms: number): string {
  *
  * 现在给两个会跳动的信号：多久、在做什么。**不显示步数和工具名**：
  * 步数只增不减、没有分母，用户读不出进度，只能读出「怎么跑了这么多」；
- * 工具名对产品也没有意义，把最近一次工具映射成动作短语就够了。
+ * 工具名对产品也没有意义，把最近一次工具映射成动作短语就够了。文件类工具
+ * 附带文件名，让人知道它在动哪个文件；命令类工具不带参数（可能含凭据）。
  * 有 todo 完成度时优先显示 `3/7 项`（分母比短语更直接），没有则用短语。
  */
 function footerStatus(
@@ -586,6 +603,7 @@ function footerStatus(
   startedAt?: number,
   todo?: TodoProgress,
   phase?: string,
+  detail?: string,
 ): object {
   const status = state.footer ?? 'thinking';
   if (status === 'tool_running') {
@@ -594,7 +612,7 @@ function footerStatus(
     if (todo) {
       bits.push(`${todo.done}/${todo.total} 项`);
     } else if (phase) {
-      head = `🧰 ${phase}`;
+      head = detail ? `🧰 ${phase} · ${detail}` : `🧰 ${phase}`;
     }
     if (startedAt) bits.push(`已 ${formatElapsed(Date.now() - startedAt)}`);
     return noteMd(`${head}${bits.length > 0 ? ` · ${bits.join(' · ')}` : '...'}`);

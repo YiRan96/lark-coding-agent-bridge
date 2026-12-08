@@ -19,7 +19,13 @@ import { APPROVAL_TIMEOUT_MS, requestBridgeApproval, type ApprovalChannel } from
 import { handleCardAction } from '../card/dispatcher';
 import { CallbackAuth } from '../card/callback-auth';
 import { CallbackNonceStore } from '../card/callback-store';
-import { changedFiles, renderCard, todoProgress, toolPhase } from '../card/run-renderer';
+import {
+  changedFiles,
+  renderCard,
+  todoProgress,
+  toolDetail,
+  toolPhase,
+} from '../card/run-renderer';
 import { MAX_CARD_BLOCK_BYTES, MAX_CARD_FINAL_BYTES, truncateByBytes } from '../card/truncate';
 import {
   finalizeIfRunning,
@@ -1627,9 +1633,10 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
     const card = renderCard(clampStateForReply(filterForPrefs(state)), {
       ...cardRenderOptions,
       changed: changedFiles(allTools),
-      // todo 完成度与动作短语同样要在过滤前算：showToolCalls=false 时工具块会被删掉
+      // todo 完成度、动作短语与文件名同样要在过滤前算：showToolCalls=false 时工具块会被删掉
       todo: todoProgress(allTools),
       phase: toolPhase(allTools),
+      detail: toolDetail(allTools),
     });
     return resolveMentions ? resolveMentionsInCard(channel, chatId, card) : card;
   };

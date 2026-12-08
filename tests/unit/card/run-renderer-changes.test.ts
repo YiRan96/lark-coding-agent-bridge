@@ -4,6 +4,7 @@ import {
   changeSummary,
   renderCard,
   todoProgress,
+  toolDetail,
   toolPhase,
 } from '../../../src/card/run-renderer';
 import { initialState, reduce } from '../../../src/card/run-state';
@@ -132,5 +133,38 @@ describe('toolPhase', () => {
   it('未收录的工具不硬凑', () => {
     expect(toolPhase([tool('mcp__dbx__dbx_execute_query', {})])).toBeUndefined();
     expect(toolPhase([])).toBeUndefined();
+  });
+});
+
+describe('toolDetail', () => {
+  it('文件类工具取文件名，Windows 与 POSIX 路径都认', () => {
+    expect(toolDetail([tool('Read', { file_path: '/repo/src/order/OrderList.vue' })])).toBe(
+      'OrderList.vue',
+    );
+    expect(toolDetail([tool('Edit', { file_path: 'C:\\repo\\src\\a.ts' })])).toBe('a.ts');
+  });
+
+  it('命令类工具不暴露参数', () => {
+    expect(toolDetail([tool('Bash', { command: 'curl -H "token: xxx"' })])).toBeUndefined();
+    expect(
+      toolDetail([tool('mcp__dbx__dbx_execute_query', { sql: 'select 1' })]),
+    ).toBeUndefined();
+  });
+
+  it('进度行显示动作与文件名', () => {
+    const state = reduce(initialState, {
+      type: 'tool_use',
+      id: 'tool-1',
+      name: 'Edit',
+      input: { file_path: '/repo/src/OrderList.vue' },
+    });
+    const json = JSON.stringify(
+      renderCard(state, {
+        phase: '正在修改文件',
+        detail: 'OrderList.vue',
+        startedAt: Date.now(),
+      }),
+    );
+    expect(json).toContain('正在修改文件 · OrderList.vue');
   });
 });
