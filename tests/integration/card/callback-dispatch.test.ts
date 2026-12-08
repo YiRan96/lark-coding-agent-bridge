@@ -100,6 +100,23 @@ describe('signed card callback dispatch', () => {
     expect(queued[0]?.content).toBe('[card-click] {"choice":"a"}');
   });
 
+  it('recovers the per-user scope for stop buttons on group-level cards', async () => {
+    // 群顶层任务按人隔离后挂在 `oc_group:user:<openId>` 下，卡片消息只能还原到
+    // `oc_group`；终止按钮必须靠 token 里签过名的 scope 找回运行中的任务。
+    const h = await createHarness();
+    const userScope = 'oc_group:user:ou_operator';
+    const activeRun = h.agent.run({ runId: 'run-active', prompt: 'running' }) as FakeAgentRun;
+    h.activeRuns.register(userScope, activeRun);
+
+    await h.dispatch({
+      cmd: 'stop',
+      __bridge_cb: true,
+      bridge_token: h.token('stop', { scope: userScope }),
+    });
+
+    expect(activeRun.stopped).toBe(true);
+  });
+
   it('rejects bridge callbacks when callback auth is unavailable', async () => {
     const h = await createHarness({ callbackAuth: false });
     const activeRun = h.agent.run({ runId: 'run-active', prompt: 'running' }) as FakeAgentRun;

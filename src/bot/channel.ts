@@ -19,7 +19,7 @@ import { APPROVAL_TIMEOUT_MS, requestBridgeApproval, type ApprovalChannel } from
 import { handleCardAction } from '../card/dispatcher';
 import { CallbackAuth } from '../card/callback-auth';
 import { CallbackNonceStore } from '../card/callback-store';
-import { changedFiles, renderCard, todoProgress } from '../card/run-renderer';
+import { changedFiles, renderCard, todoProgress, toolPhase } from '../card/run-renderer';
 import { MAX_CARD_BLOCK_BYTES, MAX_CARD_FINAL_BYTES, truncateByBytes } from '../card/truncate';
 import {
   finalizeIfRunning,
@@ -111,8 +111,8 @@ interface DangerRule {
   re: RegExp;
   tier: 'gate' | 'confirm';
   tierInTest?: 'gate' | 'confirm';
-  /** 命中即放过：问「怎么发版」「上次发版记录」这类是在咨询，不是要执行。 */
-  unless?: RegExp;
+  /** 命中即放过：问「怎么发版」「上次发版记录」这类是在咨询，不是要执行。多条任一命中即放过。 */
+  unless?: RegExp | RegExp[];
 }
 
 // 查询/排查语境，以及「不要发版」这类否定指令：说明用户在问原因或明确禁止
@@ -124,6 +124,11 @@ const DANGER_QUERY_OR_NEGATION =
 // 复合指令里的词（「检查完并删除」不能被当成查询）。
 const DANGER_NEGATION_OR_QUESTION =
   /怎么|如何|为什么|为何|吗|(?:不要|不用|无需|别|勿|禁止|不需要)[^。！？!?；;\n]{0,10}(?:删除|删掉|清空|删库|强推|重置|改权限|加管理员|提权|迁移)/;
+
+// 完成时态：动作已经发生，是在描述状态而不是请求执行。没有这条时，
+// 「前端发版了，那上面的账号浏览器调试」会被判成发版审批。
+const DANGER_COMPLETED =
+  /(?:已|刚|刚刚)(?:发版|上线|部署|发布|回滚)|(?:发版|上线|部署|发布|回滚)(?:了|过|后|完|之后)/;
 
 const DANGER_RULES: DangerRule[] = [
   {
@@ -148,14 +153,14 @@ const DANGER_RULES: DangerRule[] = [
     label: '正式环境发版',
     re: /(?:正式|生产|prod)[^。！？!?；;，,\n]{0,12}(?:发版|上线|部署|发布)|(?:发版|上线|部署|发布)[^。！？!?；;，,\n]{0,12}(?:正式|生产|prod)|(?:发|推|上)[^。！？!?；;，,\n]{0,6}(?:正式|生产|prod)|deploy.*prod/i,
     tier: 'gate',
-    unless: DANGER_QUERY_OR_NEGATION,
+    unless: [DANGER_QUERY_OR_NEGATION, DANGER_COMPLETED],
   },
   {
     label: '发布上线',
     re: /发版|上线|部署|发布|回滚/i,
     tier: 'gate',
     tierInTest: 'confirm',
-    unless: DANGER_QUERY_OR_NEGATION,
+    unless: [DANGER_QUERY_OR_NEGATION, DANGER_COMPLETED],
   },
   {
     label: '服务操作',
@@ -178,8 +183,14 @@ const DANGER_RULES: DangerRule[] = [
 const TEST_ENV_HINT = /测试|预发|灰度|(?:^|[^a-z])(?:test|sit|uat|dev)(?:$|[^a-z])/i;
 const PROD_ENV_HINT = /正式|生产|线上|prod|release/i;
 
-function dangerHitOf(text: string): { label: string; tier: 'gate' | 'confirm' } | null {
-  const rule = DANGER_RULES.find((item) => item.re.test(text) && !(item.unless && item.unless.test(text)));
+function matchesUnless(unless: RegExp | RegExp[] | undefined, text: string): boolean {
+  if (!unless) return false;
+  const patterns = Array.isArray(unless) ? unless : [unless];
+  return patterns.some((re) => re.test(text));
+}
+
+export function dangerHitOf(text: string): { label: string; tier: 'gate' | 'confirm' } | null {
+  const rule = DANGER_RULES.find((item) => item.re.test(text) && !matchesUnless(item.unless, text));
   if (!rule) return null;
   const testEnv = TEST_ENV_HINT.test(text) && !PROD_ENV_HINT.test(text);
   return { label: rule.label, tier: testEnv && rule.tierInTest ? rule.tierInTest : rule.tier };
@@ -1617,8 +1628,9 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
     const card = renderCard(clampStateForReply(filterForPrefs(state)), {
       ...cardRenderOptions,
       changed: changedFiles(allTools),
-      // todo 完成度同样要在过滤前算：showToolCalls=false 时工具块会被删掉
+      // todo 完成度与动作短语同样要在过滤前算：showToolCalls=false 时工具块会被删掉
       todo: todoProgress(allTools),
+      phase: toolPhase(allTools),
     });
     return resolveMentions ? resolveMentionsInCard(channel, chatId, card) : card;
   };

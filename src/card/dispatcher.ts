@@ -78,7 +78,9 @@ export async function handleCardAction(deps: CardDispatchDeps): Promise<void> {
   // session — look up the carrier message (the card lives on it) once.
   // Done before the access check so we know the chat mode (p2p vs group)
   // and can skip the chat allowlist for DMs.
-  const { scope, threadId, mode } = await resolveScope(deps);
+  const resolved = await resolveScope(deps);
+  const { threadId, mode } = resolved;
+  const scope = resolveActiveScope(deps, payload, resolved.scope);
 
   const accessDecision =
     mode === 'p2p'
@@ -224,6 +226,27 @@ function forwardToAgent(
     createTime: Date.now(),
   };
   deps.pending.push(scope, synthetic);
+}
+
+/**
+ * 点击这次按钮真正对应的会话 scope。
+ *
+ * 群顶层任务按人隔离后挂在 `chatId:user:<openId>` 下，而卡片消息只能还原出
+ * `chatId`，按它找活跃 run 必然落空——「终止」点了没反应就是这么来的。按钮里
+ * 签过名的 token 带着发起时的 scope，用它补回真实 scope。只在当前 scope 找不到
+ * 活跃 run 时启用，且要求 chatId 一致；授权仍由 verifyBridgeToken 完整校验。
+ */
+function resolveActiveScope(
+  deps: CardDispatchDeps,
+  payload: Record<string, unknown>,
+  scope: string,
+): string {
+  if (deps.activeRuns.get(scope)) return scope;
+  const token = typeof payload.bridge_token === 'string' ? payload.bridge_token : '';
+  if (!deps.callbackAuth || !token) return scope;
+  const signed = deps.callbackAuth.decodeVerified(token);
+  if (!signed || signed.c !== deps.evt.chatId || signed.s === scope) return scope;
+  return deps.activeRuns.get(signed.s) ? signed.s : scope;
 }
 
 function verifyBridgeToken(

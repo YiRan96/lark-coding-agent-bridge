@@ -74,12 +74,19 @@ export interface RunCardRenderOptions {
   /** 这一轮开始执行的时间戳。用来在进度行里显示「已跑多久」，让它看起来在动。 */
   startedAt?: number;
   /**
-   * 最近一次 TodoWrite 的完成度。
+   * 最近一次 TodoWrite 的完成度。当前 Claude Code 工具集里通常没有
+   * TodoWrite，拿不到时退回 `phase`。
    *
    * 必须在 `filterForPrefs` **之前**算好传进来：showToolCalls=false 时工具块
    * 会被整块过滤掉，渲染器就再也看不到那条 TodoWrite 了。
    */
   todo?: TodoProgress;
+  /**
+   * 当前在做什么的动作短语（`正在修改文件` 这类），由最近一次工具调用映射。
+   *
+   * 与 `todo` 一样必须在 `filterForPrefs` 之前算：工具块被过滤后这里就空了。
+   */
+  phase?: string;
   /**
    * 本轮改动过的文件。
    *
@@ -110,6 +117,40 @@ const IGNORED_FILE_RE = /(?:^|\/)(?:\.DS_Store|Thumbs\.db)$|\.(?:log|tmp|lock|sw
 export function isIgnoredPath(fullPath: string): boolean {
   const rel = repoRelative(fullPath);
   return IGNORED_DIR_RE.test(rel) || IGNORED_FILE_RE.test(rel);
+}
+
+/**
+ * 工具名 → 用户能读懂的动作短语。
+ *
+ * 产品不需要知道调的是 Read 还是 Grep，但「正在读取代码」能解释为什么慢；
+ * 未收录的工具返回 undefined，进度行退回「正在处理」，不硬凑。
+ */
+const TOOL_PHASES: Record<string, string> = {
+  Read: '正在读取代码',
+  Glob: '正在读取代码',
+  Grep: '正在读取代码',
+  ToolSearch: '正在查找工具',
+  Edit: '正在修改文件',
+  MultiEdit: '正在修改文件',
+  Write: '正在修改文件',
+  NotebookEdit: '正在修改文件',
+  Bash: '正在运行命令',
+  BashOutput: '正在运行命令',
+  KillShell: '正在运行命令',
+  Agent: '正在交给子代理',
+  Workflow: '正在编排流程',
+  Skill: '正在调用技能',
+  TodoWrite: '正在整理任务',
+  TaskCreate: '正在整理任务',
+  TaskUpdate: '正在整理任务',
+  WebFetch: '正在查阅资料',
+  WebSearch: '正在查阅资料',
+};
+
+/** 最近一次工具调用对应的动作短语。 */
+export function toolPhase(tools: ToolEntry[]): string | undefined {
+  const tool = tools[tools.length - 1];
+  return tool ? TOOL_PHASES[tool.name] : undefined;
 }
 
 /**
@@ -299,7 +340,7 @@ export function renderCard(state: RunState, options: RunCardRenderOptions = {}):
           width: 'weighted',
           weight: 1,
           vertical_align: 'center',
-          elements: [footerStatus(state, options.startedAt, options.todo)],
+          elements: [footerStatus(state, options.startedAt, options.todo, options.phase)],
         },
         { tag: 'column', width: 'auto', vertical_align: 'center', elements: [stopButton(options)] },
       ],
@@ -535,17 +576,28 @@ function formatElapsed(ms: number): string {
  * 原来只有「正在调用工具...」六个字，一个复杂问题跑 21 步、3 分钟，这行字
  * 从头到尾不变——用户看不出它是在干活还是卡死了，体感就是「怎么这么慢」。
  *
- * 现在给两个会跳动的信号：多久、todo 完成到几项。**不显示步数和工具名**：
+ * 现在给两个会跳动的信号：多久、在做什么。**不显示步数和工具名**：
  * 步数只增不减、没有分母，用户读不出进度，只能读出「怎么跑了这么多」；
- * 工具名对产品也没有意义，他们只需要知道它还在动、还剩多少。
+ * 工具名对产品也没有意义，把最近一次工具映射成动作短语就够了。
+ * 有 todo 完成度时优先显示 `3/7 项`（分母比短语更直接），没有则用短语。
  */
-function footerStatus(state: RunState, startedAt?: number, todo?: TodoProgress): object {
+function footerStatus(
+  state: RunState,
+  startedAt?: number,
+  todo?: TodoProgress,
+  phase?: string,
+): object {
   const status = state.footer ?? 'thinking';
   if (status === 'tool_running') {
     const bits: string[] = [];
-    if (todo) bits.push(`${todo.done}/${todo.total} 项`);
+    let head = '🧰 正在处理';
+    if (todo) {
+      bits.push(`${todo.done}/${todo.total} 项`);
+    } else if (phase) {
+      head = `🧰 ${phase}`;
+    }
     if (startedAt) bits.push(`已 ${formatElapsed(Date.now() - startedAt)}`);
-    return noteMd(`🧰 正在处理${bits.length > 0 ? ` · ${bits.join(' · ')}` : '...'}`);
+    return noteMd(`${head}${bits.length > 0 ? ` · ${bits.join(' · ')}` : '...'}`);
   }
   // 省略号表示「还在继续」，否则静态文案看起来像卡住了
   const text = status === 'thinking' ? '🧠 正在思考...' : '✍️ 正在输出...';

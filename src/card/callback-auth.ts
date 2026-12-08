@@ -59,6 +59,10 @@ export type CallbackVerifyResult =
         | 'nonce-revoked';
     };
 
+type TokenInspection =
+  | { ok: true; payload: CallbackPayload }
+  | { ok: false; reason: 'malformed' | 'unknown-key' | 'bad-signature' | 'expired' };
+
 const PREFIX = 'bridge_cb.v1';
 
 export class CallbackAuth {
@@ -92,7 +96,37 @@ export class CallbackAuth {
     return `${PREFIX}.${encoded}.${sign(encoded, key.secret)}`;
   }
 
+  /**
+   * 只校验格式、签名与有效期，返回 token 里的 payload；不校验点击上下文，
+   * 也不消费 nonce。
+   *
+   * 用于卡片消息本身还原不出会话 scope 时（群顶层任务按人隔离后挂在
+   * `chatId:user:<openId>` 下，消息只能还原到 `chatId`）：先用签过名的
+   * scope 定位活跃 run，真正的授权仍由 `verify` 完成。
+   */
+  decodeVerified(token: string): CallbackPayload | undefined {
+    const inspected = this.inspect(token);
+    return inspected.ok ? inspected.payload : undefined;
+  }
+
   verify(token: string, expected: CallbackVerifyExpected): CallbackVerifyResult {
+    const inspected = this.inspect(token);
+    if (!inspected.ok) return { ok: false, reason: inspected.reason };
+    const payload = inspected.payload;
+    if (!matchesExpected(payload, expected)) {
+      return { ok: false, reason: 'context-mismatch' };
+    }
+
+    const nonceState = this.nonceStore.state(payload.n);
+    if (nonceState === 'revoked') return { ok: false, reason: 'nonce-revoked' };
+    if (nonceState === 'used') return { ok: false, reason: 'nonce-replay' };
+    if (!this.nonceStore.consume(payload.n)) {
+      return { ok: false, reason: 'nonce-replay' };
+    }
+    return { ok: true, payload };
+  }
+
+  private inspect(token: string): TokenInspection {
     const parts = token.split('.');
     if (parts.length !== 4 || `${parts[0]}.${parts[1]}` !== PREFIX) {
       return { ok: false, reason: 'malformed' };
@@ -109,16 +143,6 @@ export class CallbackAuth {
       return { ok: false, reason: 'bad-signature' };
     }
     if (payload.exp <= this.now()) return { ok: false, reason: 'expired' };
-    if (!matchesExpected(payload, expected)) {
-      return { ok: false, reason: 'context-mismatch' };
-    }
-
-    const nonceState = this.nonceStore.state(payload.n);
-    if (nonceState === 'revoked') return { ok: false, reason: 'nonce-revoked' };
-    if (nonceState === 'used') return { ok: false, reason: 'nonce-replay' };
-    if (!this.nonceStore.consume(payload.n)) {
-      return { ok: false, reason: 'nonce-replay' };
-    }
     return { ok: true, payload };
   }
 

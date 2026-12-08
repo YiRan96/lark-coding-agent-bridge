@@ -1,5 +1,11 @@
 import { describe, expect, it } from 'vitest';
-import { changedFiles, changeSummary, renderCard, todoProgress } from '../../../src/card/run-renderer';
+import {
+  changedFiles,
+  changeSummary,
+  renderCard,
+  todoProgress,
+  toolPhase,
+} from '../../../src/card/run-renderer';
 import { initialState, reduce } from '../../../src/card/run-state';
 import type { ToolEntry } from '../../../src/card/run-state';
 
@@ -81,22 +87,50 @@ describe('todoProgress', () => {
 });
 
 describe('进度行', () => {
-  it('用 todo 完成度替代步数', () => {
-    const state = reduce(initialState, {
-      type: 'tool_use',
-      id: 'tool-1',
-      name: 'TodoWrite',
-      input: {
-        todos: [
-          { content: 'a', status: 'completed' },
-          { content: 'b', status: 'pending' },
-        ],
-      },
-    });
+  const runningWithTool = reduce(initialState, {
+    type: 'tool_use',
+    id: 'tool-1',
+    name: 'Edit',
+    input: { file_path: '/repo/a.ts' },
+  });
+
+  it('有 todo 完成度时显示分母，替代步数', () => {
     const json = JSON.stringify(
-      renderCard(state, { todo: { done: 1, total: 2 }, startedAt: Date.now() }),
+      renderCard(runningWithTool, {
+        todo: { done: 1, total: 2 },
+        phase: '正在修改文件',
+        startedAt: Date.now(),
+      }),
     );
     expect(json).toContain('1/2 项');
     expect(json).not.toContain('第 1 步');
+    // 完成度是比动作短语更直接的分母，两者同时可用时只显示完成度
+    expect(json).not.toContain('正在修改文件');
+  });
+
+  it('没有 todo 时退回动作短语', () => {
+    const json = JSON.stringify(
+      renderCard(runningWithTool, { phase: '正在修改文件', startedAt: Date.now() }),
+    );
+    expect(json).toContain('正在修改文件');
+    expect(json).not.toContain('正在处理');
+  });
+
+  it('短语也拿不到时只说正在处理', () => {
+    const json = JSON.stringify(renderCard(runningWithTool, { startedAt: Date.now() }));
+    expect(json).toContain('正在处理');
+  });
+});
+
+describe('toolPhase', () => {
+  it('把最近一次工具映射成动作短语', () => {
+    expect(toolPhase([tool('Read', {})])).toBe('正在读取代码');
+    expect(toolPhase([tool('Read', {}), tool('Edit', {})])).toBe('正在修改文件');
+    expect(toolPhase([tool('Bash', {})])).toBe('正在运行命令');
+  });
+
+  it('未收录的工具不硬凑', () => {
+    expect(toolPhase([tool('mcp__dbx__dbx_execute_query', {})])).toBeUndefined();
+    expect(toolPhase([])).toBeUndefined();
   });
 });
