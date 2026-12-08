@@ -1389,9 +1389,8 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
   // user's message. Otherwise the SDK posts at top level and the user's
   // topic discussion breaks visually.
   // 群顶层 @ 消息先本地判一次要不要开话题：私聊不开，话题内的消息继续跟话题，
-  // 只有命中任务特征才新开。判定只读本地状态文件，中控台不在线也照常工作。
-  // 私聊不开话题；已经在话题里的一律跟话题；群顶层任务按关键词/长度开新话题。
-  // scope 与回复位置无关：普通群按人，顶层消息和话题内追问始终是同一个会话。
+  // 默认开、只豁免闲聊与短问句（判据见 topic-rules）。判定纯本地，中控台不在线
+  // 也照常工作。scope 与回复位置无关：普通群按人，顶层消息和话题内追问始终是同一个会话。
   const wantThread =
     lastMsg.chatType !== 'p2p' &&
     (Boolean(lastMsg.threadId) || isTaskTurn(String(lastMsg.content ?? '')));

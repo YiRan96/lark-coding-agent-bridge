@@ -1,7 +1,3 @@
-import { readFileSync } from 'node:fs';
-import { homedir } from 'node:os';
-import { join } from 'node:path';
-
 /**
  * 「这条消息算不算一个任务，要不要开话题」的判定。
  *
@@ -9,81 +5,39 @@ import { join } from 'node:path';
  * `scope.ts`：普通群按人、话题群按话题、私聊按 chatId。这样追问续接不依赖
  * 任何可变状态，任务判定错了最多是话题开得不对，不会丢上下文。
  *
- * 关键词：内置 + 可选的 ~/.lark-channel/topics.json 覆盖（本地文件，不依赖中控台）。
+ * 方向是黑名单：群顶层 @bot 的消息默认算任务、开话题，只豁免明确的闲聊与短问句。
+ * 反过来「命中任务词才开」永远追不上业务措辞（「处理登记表226那个」「跟进下
+ * 昨天那个」都没有固定关键词），而问句有稳定的语法特征（问号、疑问词），更适合
+ * 做豁免判据。带编号、链接、代码块的消息即使写成问句也按任务处理。
  */
 
-/** 内置任务词。前 13 个沿用中控台时代的词表，后面几个补常见说法。 */
-const BUILTIN_WORDS = [
-  '排查',
-  '报错',
-  '挂了',
-  '构建失败',
-  '发版失败',
-  '异常',
-  '超时',
-  '白屏',
-  '起不来',
-  '没反应',
-  '接口报错',
-  '服务异常',
-  '构建异常',
-  '宕机',
-  '报警',
-  '崩溃',
-  '打不开',
-];
-
-function bridgeHome(): string {
-  return process.env.LARK_CHANNEL_HOME ?? join(homedir(), '.lark-channel');
-}
-
-/** 可在 ~/.lark-channel/topics.json 里写 { "words": ["..."] } 追加关键词。 */
-export function topicWords(): string[] {
-  const words = new Set(BUILTIN_WORDS);
-  try {
-    const raw = JSON.parse(readFileSync(join(bridgeHome(), 'topics.json'), 'utf8')) as {
-      words?: unknown[];
-    };
-    for (const word of raw?.words ?? []) if (word) words.add(String(word));
-  } catch {
-    // 没有这个文件就只用内置词表
-  }
-  return [...words];
-}
-
-/** 明确的「这是另一件事」说法，命中就当作任务。 */
-const NEW_TASK_RE = /新任务|新需求|新问题|另一个问题|另一个任务|另一件事|换个话题/i;
+/** 整句闲聊 / 确认，不构成任务。由确认词与标点组成即可。 */
+const CHAT_ONLY_RE =
+  /^(?:(?:在吗|在不在|在么|你好|hi|hello|嗨|谢谢|谢了|好的|好|行|收到|嗯|ok|okay|继续|稍等|等一下|辛苦[了啦]?|哈|😂|🙏)[\s!！。~～,.，？?、]*)+$/i;
 
 /**
- * 纯问答（「这个接口怎么改」「群成员有哪些」）不开话题；任务特征命中才开。
- * 只在群顶层消息上用：私聊不开，已经在话题里的一律跟话题。
+ * 硬任务信号：编号、链接、代码块、本地路径——即使写成问句也是任务。
+ *
+ * 编号不总带 `#`：同事常写「登记表226」「按232、233、253、260…」
+ * 「处理登记问题#244和247」，所以除了 `#N` 还要认中文上下文里的纯数字。
+ * 只认「登记/问题/复测/按」后面的编号，避免把「2026 和 2027」这类年份
+ * 或普通数字列举当成任务。
  */
+const HARD_TASK_RE =
+  /#\d{2,6}\b|(?:登记表|问题表|问题项|问题|登记|复测|按)\s*#?\d{2,6}|https?:\/\/|```|(?:^|\s)[A-Za-z]:[\\/]|(?:^|\s)(?:src|tests?)\//;
+
+/** 疑问特征：句尾问号、句首疑问词，或短句里出现疑问词。 */
+const QUESTION_RE =
+  /[？?]\s*$|^(?:怎么|如何|为什么|为何|什么|哪些|哪里|在哪|多少|是否|能否|可以|有没有|是不是|能不能|请问)|(?:怎么|如何|为什么|为何|哪些|哪里|在哪|多少|是否|能否|有没有|是不是|能不能)/;
+
+/** 超过这个长度基本是需求描述或报错粘贴，短问句判据不再适用。 */
+const SHORT_QUESTION_MAX = 60;
+
 export function isTaskTurn(text: string): boolean {
-  if (!text.trim()) return false;
-
-  // 长度兜底：几百字的消息几乎必然是任务（需求描述、报错粘贴、日志片段），
-  // 而下面的关键词判据都要求特定搭配。实测踩过的漏判：
-  // 「SCM 招标项目、立项和定标环节的审批事件开发…」几百字的需求描述，
-  // 既不出现「新功能」，也没有编号/发版词，7 条关键词判据全部落空 → 没开话题 → 占满整群。
-  // 判断「是不是任务」不该依赖措辞，长度是最客观的信号。
-  if (text.trim().length >= 150) return true;
-
-  if (NEW_TASK_RE.test(text)) return true;
-  if (
-    /(?:查|排查|定位|修|修复|跟进|处理)[^。！？!?\n]{0,12}(?:bug|缺陷|故障)|(?:开发|实现|新增|加|做)[^。！？!?\n]{0,8}新功能|新功能(?:需求|开发)/i.test(
-      text,
-    )
-  ) {
-    return true;
-  }
-  if (topicWords().some((word) => word && text.includes(word))) return true;
-  if (
-    /(生产|线上|正式)[^，。]{0,8}(故障|宕机|报警|报错|异常|挂了|打不开|白屏|超时|崩溃|不可用)/.test(text) ||
-    /宕机|报警|崩溃|白屏|打不开|无法使用/.test(text)
-  ) {
-    return true;
-  }
-  if (/发版|上线|发布|部署|回滚/.test(text) && !/记录|历史|情况|进度|日志|哪次/.test(text)) return true;
-  if (/\b[A-Z][A-Z0-9]{1,9}(?:-\d{2,6})+\b/.test(text) || /#\d{2,6}\b/.test(text)) return true;
-  return false;
+  const trimmed = text.trim();
+  if (!trimmed) return false;
+  if (CHAT_ONLY_RE.test(trimmed)) return false;
+  if (HARD_TASK_RE.test(trimmed)) return true;
+  if (trimmed.length <= SHORT_QUESTION_MAX && QUESTION_RE.test(trimmed)) return false;
+  return true;
 }
