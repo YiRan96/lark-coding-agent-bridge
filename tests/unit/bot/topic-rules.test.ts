@@ -21,19 +21,21 @@ describe('会话作用域', () => {
     expect(scopeIdFor({ ...base, mode: 'topic', threadId: undefined })).toBe('oc_chat');
   });
 
-  it('普通群按人隔离', () => {
-    expect(scopeIdFor({ ...base, mode: 'group', threadId: undefined })).toBe(
-      'oc_chat:user:ou_alice',
-    );
+  it('普通群顶层全群共享一个会话', () => {
+    expect(scopeIdFor({ ...base, mode: 'group', threadId: undefined })).toBe('oc_chat');
     expect(
       scopeIdFor({ ...base, mode: 'group', senderId: 'ou_bob', threadId: undefined }),
-    ).toBe('oc_chat:user:ou_bob');
+    ).toBe('oc_chat');
   });
 
-  it('普通群里带 threadId 的消息（回复在话题里）仍是同一个人的会话', () => {
+  it('普通群里带 threadId 的消息按话题共享，与发送人无关', () => {
+    // 话题是一段共享讨论：不同参与者在同一个线程里 @ bot，用的是同一个会话。
     expect(scopeIdFor({ ...base, mode: 'group', threadId: 'omt_123' })).toBe(
-      'oc_chat:user:ou_alice',
+      'oc_chat:omt_123',
     );
+    expect(
+      scopeIdFor({ ...base, mode: 'group', senderId: 'ou_bob', threadId: 'omt_123' }),
+    ).toBe('oc_chat:omt_123');
   });
 });
 

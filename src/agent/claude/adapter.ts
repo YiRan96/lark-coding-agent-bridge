@@ -64,8 +64,13 @@ export class ClaudeAdapter implements AgentAdapter {
     const cwd = opts.cwd;
 
     // 消费确认探针：只有真正开始执行的 turn 才会把用户消息写进会话转录。
+    // 只对 resume 的旧会话启用：回执 turn 是「恢复旧会话」的产物，新会话不会出现，
+    // 而新会话的转录文件刚创建、写入滞后，用它做判据反而会把正常轮次判成回执。
     const messageIds = extractMessageIds(opts.prompt);
-    const probe = messageIds.length > 0 ? new PromptRecordProbe(cwd, messageIds, opts.sessionId) : null;
+    const probe =
+      opts.sessionId && messageIds.length > 0
+        ? new PromptRecordProbe(cwd, messageIds, opts.sessionId)
+        : null;
 
     // The prompt and bridge system prompt must NOT go through argv. On Windows,
     // `claude` resolves to a `claude.cmd` shim and cross-spawn routes it through
@@ -251,8 +256,8 @@ const SEGMENT_BUFFER_LIMIT_BYTES = 2 * 1024 * 1024;
  *
  * 1. **不提前结束**：一条 turn 结束时先判断它是不是我们的。不是就丢掉这段输出、
  *    继续读同一个进程的事件流——Claude Code 会接着处理排队中的真实消息。
- * 2. **消费确认**：判断依据优先读会话转录（只有真正开始执行的 turn 才会把用户
- *    消息写进 `*.jsonl`），拿不到转录时退回「有工具调用 / 有实质正文」的启发式。
+ * 2. **消费确认**：判断依据优先读会话转录（本轮消息的 user 记录之后要有 assistant
+ *    记录，见 PromptRecordProbe），拿不到转录时退回「有工具调用 / 有实质正文」的启发式。
  *
  * 只有进程确实没有后续 turn（旧版本行为）时才重开一次进程兜底；两次都不是我们的，
  * 发 error 而不是假完成。
@@ -269,6 +274,8 @@ async function* createRetryingEventStream(input: {
   let attempt = input.first;
   let attemptNo = 1;
   let everWork = false;
+  /** 进程退出前已确认「本轮确实执行过」：此时不能再重投，只能把结果丢失告诉用户。 */
+  let alreadyExecuted = false;
   let foreignWatchdog: NodeJS.Timeout | undefined;
   const clearWatchdog = (): void => {
     if (foreignWatchdog) clearTimeout(foreignWatchdog);
@@ -280,6 +287,9 @@ async function* createRetryingEventStream(input: {
       let buffer: AgentEvent[] = [];
       let bufferBytes = 0;
       let segmentWork = false;
+      // done 时被判成回执、但可能在进程退出后确认其实是本轮的那段输出。
+      // 不立刻丢：转录落盘慢时，done 判 false、退出时又判 true，丢了就是一张空卡。
+      let foreignBuffer: AgentEvent[] = [];
       // 这段 turn 已判定的归属：null 还没判、true 是我们的、false 是回执。
       let ownership: boolean | null = null;
       let buffering = true;
@@ -313,12 +323,30 @@ async function* createRetryingEventStream(input: {
           segmentWork = true;
         }
 
+        // 工具调用直接决定这一段是本轮：回执 turn 只会回一句话，不会调工具。
+        // 转录落盘可能比 stdout 慢（实测能慢到几分钟），一次判定失败就把整段
+        // 长工具扣在 buffer 里，卡片会一直停在「思考中」。所以先给 probe 最多
+        // 500ms 确认；仍确认不了也按工具调用认领。
+        if (buffering && ownership === null && evt.type === 'tool_use') {
+          ownership = await ownsThisTurn(input.probe, true, 5);
+          if (!ownership) log.warn('agent', 'tool-turn-unconfirmed', { attempt: attemptNo });
+          ownership = true;
+          foreignBuffer = [];
+          yield* buffer;
+          buffer = [];
+          bufferBytes = 0;
+          buffering = false;
+          yield evt;
+          continue;
+        }
+
         // 第一处「在干活」的证据就判定归属并缓存结论，后面不再重判：
         // 下一个 turn 的 user 记录可能在我们读 done 之前就写进转录，重判会认错。
         if (firstWork) {
           ownership = await ownsThisTurn(input.probe, true);
           if (ownership) {
             // 确认是本轮：立即放行并透传，不能把整轮（含大量工具输出）攒在内存里。
+            foreignBuffer = [];
             yield* buffer;
             buffer = [];
             bufferBytes = 0;
@@ -333,17 +361,19 @@ async function* createRetryingEventStream(input: {
 
         if (evt.type === 'done') {
           sawDone = evt.terminationReason === 'normal';
-          if (ownership === null) ownership = await ownsThisTurn(input.probe, false);
+          if (ownership === null) ownership = await ownsThisTurn(input.probe, false, 2);
           if (ownership) {
             yield* buffer;
             return;
           }
-          // 不是我们这轮（典型的：后台任务回执）——丢掉，继续等下一个 turn。
+          // 不是我们这轮（典型的：后台任务回执）——输出先留着，等进程退出时
+          // 再确认一次：若最终判成本轮，这份就是真实回复，不能丢。
           log.info('agent', 'foreign-turn', {
             attempt: attemptNo,
             events: buffer.length,
             work: segmentWork,
           });
+          foreignBuffer = buffer;
           buffer = [];
           bufferBytes = 0;
           segmentWork = false;
@@ -383,11 +413,21 @@ async function* createRetryingEventStream(input: {
       const ownedAtEnd =
         ownership === true || (ownership === null && (await ownsThisTurn(input.probe, segmentWork)));
       if (ownedAtEnd) {
-        yield* buffer;
+        // 本段 buffer 可能因为在 done 时被误判成回执而清空过；那份输出还留在
+        // foreignBuffer 里，此时确认是本轮就补发出去，别给用户一张空卡。
+        yield* (buffer.length > 0 ? buffer : foreignBuffer);
         return;
       }
 
-      if (attemptNo === 1 && (sawDone || !everWork)) {
+      // 重开进程会把同一条消息再投递一次；如果它其实已经执行过（转录里已有
+      // 回答），重跑就会重复产生副作用。进程已退出，这里再确认一次再决定。
+      const executedByNow =
+        attemptNo === 1 &&
+        input.probe !== null &&
+        input.probe.usable &&
+        (await ownsThisTurn(input.probe, segmentWork));
+      if (executedByNow) alreadyExecuted = true;
+      if (attemptNo === 1 && !executedByNow && (sawDone || !everWork)) {
         log.warn('agent', 'noop-retry', {
           attempt: attemptNo,
           reason: 'the queued user message was not executed by this process',
@@ -408,11 +448,14 @@ async function* createRetryingEventStream(input: {
       break;
     }
 
-    // 两次都没处理到这条消息：不给用户留一张「已完成」的假卡。
-    log.warn('agent', 'noop-run', { attempt: attemptNo });
+    // 两次都没拿到可展示的结果：不给用户留一张「已完成」的假卡。
+    log.warn('agent', 'noop-run', { attempt: attemptNo, alreadyExecuted });
     yield {
       type: 'error',
-      message: '这条消息没有被 agent 执行（本轮没有任何动作），请再发一次',
+      // 已执行但输出没能取回的，明确让用户先确认再重发——重发可能重复产生副作用。
+      message: alreadyExecuted
+        ? '这条消息已经执行，但结果没能取回。请先确认结果是否已生效，再决定是否重发'
+        : '这条消息没有被 agent 执行（本轮没有任何动作），请再发一次',
       terminationReason: 'failed',
     };
   } finally {
@@ -427,13 +470,23 @@ async function* createRetryingEventStream(input: {
  * 有转录就信转录；拿不到（非 bridge 调用、文件还没建、路径规则变了）就退回
  * 「有工具调用 / 有实质正文」的启发式。
  *
- * 只读一次、不重试：用户消息是在 turn 开始时就写进转录的，第一处工作证据出现
- * 时它必然已经在文件里。重试反而会把「下一个 turn 的 user 记录」误算成当前这段，
- * 把回执 turn 认成用户的。
+ * 转录落盘通常比 stdout 里的 result 晚一点，所以 done 判定允许短暂重试
+ * （`retries × 100ms`），否则会把正在跑的本轮误判成回执 turn。重试有上限：
+ * 真的回执 turn 不会因为多等一会儿就出现「我们这条消息的 assistant 记录」，
+ * 等太久反而会把下一个 turn 算进来。
  */
-async function ownsThisTurn(probe: PromptRecordProbe | null, segmentWork: boolean): Promise<boolean> {
+async function ownsThisTurn(
+  probe: PromptRecordProbe | null,
+  segmentWork: boolean,
+  retries = 0,
+): Promise<boolean> {
   if (!probe || !probe.usable || !probe.available) return segmentWork;
-  return probe.seen();
+  if (probe.seen()) return true;
+  for (let i = 0; i < retries; i += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    if (probe.seen()) return true;
+  }
+  return false;
 }
 
 function approximateBytes(evt: AgentEvent): number {

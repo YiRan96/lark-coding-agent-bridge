@@ -78,12 +78,14 @@ import { startKeepalive } from './keepalive';
 import { PendingQueue } from './pending-queue';
 import { ProcessPool } from './process-pool';
 import {
+  commitTopicBuffer,
+  fetchChatContext,
   fetchGroupContext,
   fetchQuotedContext,
   fetchTopicContext,
   limitContextChars,
+  peekTopicBuffer,
   recordTopicBuffer,
-  takeTopicBuffer,
   type QuotedContext,
 } from './quote';
 import { lookupMessageThreadId } from './thread-id';
@@ -99,7 +101,7 @@ import {
 
 // 200ms 消抖：上游 600ms 在群里太迟钝——同事连发两句会被拖成两轮。
 // 合并消息靠 pending 队列而不是这段等待时间，压短不会丢消息。
-const DEBOUNCE_MS = 200;
+const DEBOUNCE_MS = 600;
 const STREAM_TERMINAL_GRACE_MS = 3000;
 const REACTION_CLEANUP_GRACE_MS = 1000;
 /** 运行中卡片的定时重绘间隔：让「已 M:SS」在长时间工具调用期间也继续走。 */
@@ -438,7 +440,7 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
       try {
         const resolvedMode = await chatModeCache.resolve(channel, firstMsg.chatId);
         // 与 intake 保持一致：是否话题群看真实群类型，不看消息有没有 threadId。
-        // 普通群的 thread 只是回复位置，scope 仍是 chatId:user:<sender>。
+        // 话题（thread）在普通群里同样共享会话，scope 是 chatId:threadId。
         const mode = resolvedMode === 'topic' ? 'topic' : resolvedMode;
         if (
           firstMsg.threadId &&
@@ -451,6 +453,37 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
             threadId: firstMsg.threadId,
           });
         }
+
+        // 群顶层的任务 fork 到新话题：同一批消息（600ms 静默窗口内）共用一条
+        // 话题根，话题之间互相隔离；判定只看结构，不看内容。fork 放在批处理层
+        // 而不是 intake，是为了让连发的几段消息合并成一个话题。
+        let effectiveScope = scope;
+        let effectiveBatch = batch;
+        if (!firstMsg.threadId && mode !== 'topic' && firstMsg.chatType !== 'p2p') {
+          const forkedThreadId = await forkTaskToTopic(channel, firstMsg);
+          if (forkedThreadId) {
+            effectiveBatch = batch.map((msg) => ({ ...msg, threadId: forkedThreadId }));
+            effectiveScope = `${firstMsg.chatId}:${forkedThreadId}`;
+            recordThreadParticipant({
+              chatId: firstMsg.chatId,
+              threadId: forkedThreadId,
+              senderId: firstMsg.senderId,
+              ...(firstMsg.senderName ? { senderName: firstMsg.senderName } : {}),
+              ...(firstMsg.senderType ? { senderType: firstMsg.senderType } : {}),
+              ...(channel.botIdentity?.openId ? { botOpenId: channel.botIdentity.openId } : {}),
+            });
+            // 任务改在话题 scope 跑，入队时按群 scope 落的那条快照要收掉，
+            // 否则重启会把同一条消息再投递一次。
+            inflight?.dropQueued(scope);
+            log.info('intake', 'task-forked-to-topic', {
+              scope: effectiveScope,
+              threadId: forkedThreadId,
+              msgId: firstMsg.messageId,
+              batchSize: batch.length,
+            });
+          }
+        }
+
         await runAgentBatch({
           channel,
           executor,
@@ -458,13 +491,13 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
           sessionCatalog,
           workspaces,
           media,
-          batch,
+          batch: effectiveBatch,
           controls,
           cotClient,
           callbackAuth,
           activePolicyFingerprints,
           lastRunModelByScope,
-          scope,
+          scope: effectiveScope,
           mode,
           inflight,
         });
@@ -506,6 +539,7 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
           logThreadModeOverride,
           executor,
           pool,
+          inflight,
         }),
       ).catch((err) => log.fail('intake', err));
     },
@@ -662,53 +696,69 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
       // 超过 24 小时的残留不再打扰；时间解析失败的保留，交给通知兜底
       return !Number.isFinite(at) || Date.now() - at <= 24 * 60 * 60 * 1000;
     });
-    if (entries.length > 0 && resumeMode !== 'off') {
-      void (async () => {
-        await notifyInterruptedRuns(
-          channel,
-          entries,
-          resumeMode === 'auto' ? 'auto' : 'notify',
-        );
-        if (resumeMode !== 'auto') return;
-        for (const entry of entries) {
-          const msg = syntheticResumeMessage(entry);
-          if (!msg) continue;
-          const runMode: ChatMode =
-            entry.chatMode ?? (entry.chatType === 'p2p' ? 'p2p' : entry.threadId ? 'topic' : 'group');
-          void withTrace(
-            { chatId: entry.chatId, threadId: msg.threadId, messageId: msg.messageId },
-            async () => {
-              pending.block(entry.scopeId);
-              runningBatchByScope.set(entry.scopeId, [msg]);
-              try {
-                await runAgentBatch({
-                  channel,
-                  executor,
-                  sessions,
-                  sessionCatalog,
-                  workspaces,
-                  media,
-                  batch: [msg],
-                  controls,
-                  cotClient,
-                  callbackAuth,
-                  activePolicyFingerprints,
-                  lastRunModelByScope,
-                  scope: entry.scopeId,
-                  mode: runMode,
-                  inflight,
-                  autoResume: true,
-                });
-              } catch (err) {
-                log.fail('auto-resume', err, { scope: entry.scopeId });
-              } finally {
-                runningBatchByScope.delete(entry.scopeId);
-                pending.unblock(entry.scopeId);
-              }
-            },
+    if (entries.length > 0) {
+      const queuedEntries = entries.filter((entry) => entry.status === 'queued');
+      const interrupted = entries.filter((entry) => entry.status !== 'queued');
+
+      // 排队中、还没开始跑的：按原文重新投递，用户无感（不用重发）。
+      for (const entry of queuedEntries) {
+        const msg = syntheticQueuedMessage(entry);
+        if (!msg) continue;
+        log.info('inflight', 'requeue-queued', {
+          scope: entry.scopeId,
+          messageId: entry.messageId,
+        });
+        pending.push(entry.scopeId, msg);
+      }
+
+      if (interrupted.length > 0 && resumeMode !== 'off') {
+        void (async () => {
+          await notifyInterruptedRuns(
+            channel,
+            interrupted,
+            resumeMode === 'auto' ? 'auto' : 'notify',
           );
-        }
-      })();
+          if (resumeMode !== 'auto') return;
+          for (const entry of interrupted) {
+            const msg = syntheticResumeMessage(entry);
+            if (!msg) continue;
+            const runMode: ChatMode =
+              entry.chatMode ?? (entry.chatType === 'p2p' ? 'p2p' : entry.threadId ? 'topic' : 'group');
+            void withTrace(
+              { chatId: entry.chatId, threadId: msg.threadId, messageId: msg.messageId },
+              async () => {
+                pending.block(entry.scopeId);
+                runningBatchByScope.set(entry.scopeId, [msg]);
+                try {
+                  await runAgentBatch({
+                    channel,
+                    executor,
+                    sessions,
+                    sessionCatalog,
+                    workspaces,
+                    media,
+                    batch: [msg],
+                    controls,
+                    cotClient,
+                    callbackAuth,
+                    activePolicyFingerprints,
+                    lastRunModelByScope,
+                    scope: entry.scopeId,
+                    mode: runMode,
+                    inflight,
+                    autoResume: true,
+                  });
+                } catch (err) {
+                  log.fail('auto-resume', err, { scope: entry.scopeId });
+                } finally {
+                  runningBatchByScope.delete(entry.scopeId);
+                  pending.unblock(entry.scopeId);
+                }
+              },
+            );
+          }
+        })();
+      }
     }
   }
 
@@ -842,6 +892,36 @@ async function sendForwardFetchFailedHint(
   }
 }
 
+/**
+ * 把群顶层的任务 fork 到一个新话题，返回话题 id。
+ *
+ * 飞书的「话题」必须由一条 `replyInThread` 的消息产生，这条消息就是话题根。
+ * 内容固定为「已收到，处理结果见下条消息」——它不承载结果，只负责把话题建出来，
+ * 同时告诉用户真正的回复在下面。
+ *
+ * 失败返回 undefined，调用方回退到群顶层会话（任务照常跑，只是不 fork）。
+ */
+async function forkTaskToTopic(
+  channel: LarkChannel,
+  msg: NormalizedMessage,
+): Promise<string | undefined> {
+  try {
+    const sent = await channel.send(
+      msg.chatId,
+      { text: '已收到，处理结果见下条消息' },
+      { replyTo: msg.messageId, replyInThread: true },
+    );
+    const [item] = await channel.fetchRawMessage(sent.messageId);
+    return (item as { thread_id?: string } | undefined)?.thread_id;
+  } catch (err) {
+    log.warn('intake', 'task-fork-failed', {
+      msgId: msg.messageId,
+      err: err instanceof Error ? err.message : String(err),
+    });
+    return undefined;
+  }
+}
+
 interface IntakeDeps {
   channel: LarkChannel;
   agent: AgentAdapter;
@@ -858,6 +938,8 @@ interface IntakeDeps {
   logThreadModeOverride: LogThreadModeOverride;
   executor: RunExecutor;
   pool: ProcessPool;
+  /** 排队快照：消息入队时落盘，重启窗口里的「已收到但还没跑」不会丢。 */
+  inflight?: InflightStore;
 }
 
 type LogThreadModeOverride = (input: {
@@ -882,6 +964,7 @@ async function intakeMessage(deps: IntakeDeps): Promise<void> {
     logThreadModeOverride,
     executor,
     pool,
+    inflight,
   } = deps;
   const preview = msg.content.length > 80 ? `${msg.content.slice(0, 80)}…` : msg.content;
   // Resolve scope (and underlying chat mode) once at intake — every
@@ -921,11 +1004,16 @@ async function intakeMessage(deps: IntakeDeps): Promise<void> {
       threadId,
     });
   }
+  // 普通群里只有「回复进某个话题」才把 threadId 当会话边界：消息自己就是
+  // 话题根（rootId === messageId）时它属于群顶层，仍按人。话题群不受此限，
+  // 每个话题根本身就是一条独立讨论。
+  const scopeThreadId =
+    chatMode === 'topic' || (threadId && msg.rootId !== msg.messageId) ? threadId : undefined;
   const scope = scopeIdFor({
     chatId: msg.chatId,
     chatType: msg.chatType,
     mode: chatMode,
-    threadId,
+    threadId: scopeThreadId,
     senderId: msg.senderId,
   });
   log.info('intake', 'enter', {
@@ -969,7 +1057,8 @@ async function intakeMessage(deps: IntakeDeps): Promise<void> {
   // targeted or undirected chatter.
   // 话题内可见消息（含没 @ bot 的）先入内存缓存，供新 session 注入上下文。
   // 没 @ 的消息随后仍然直接 return，不触发 run——只是把它们留给下一次真正被叫到时用。
-  if (chatMode === 'topic' && threadId) {
+  // 只录真正的话题会话（scopeThreadId 有值）；群顶层按人的消息不进来。
+  if (scopeThreadId) {
     recordTopicBuffer(scope, emsg, channel.botIdentity?.openId);
   }
   // 话题参与者：普通群自己开的回复线程也算，用于回复时自动 @ 当事人
@@ -1054,6 +1143,20 @@ async function intakeMessage(deps: IntakeDeps): Promise<void> {
     }
   }
 
+  // 入队即落快照：重启窗口正好落在「入队后、开跑前」时，消息不会静默消失。
+  inflight?.queue({
+    scopeId: scope,
+    chatId: emsg.chatId,
+    chatType: emsg.chatType,
+    chatMode,
+    ...(threadId ? { threadId } : {}),
+    messageId: emsg.messageId,
+    promptPreview: String(emsg.content ?? '').slice(0, 200),
+    prompt: String(emsg.content ?? '').slice(0, 4000),
+    senderId: emsg.senderId,
+    ...(emsg.senderName ? { senderName: emsg.senderName } : {}),
+    startedAt: new Date().toISOString(),
+  });
   const size = pending.push(scope, emsg);
   log.info('intake', 'queued', { scope, queueSize: size, debounceMs: DEBOUNCE_MS });
 }
@@ -1099,6 +1202,30 @@ async function notifyInterruptedRuns(
 }
 
 /** 把重启残留的 inflight 快照还原成一条合成用户消息，交给正常 run 流程。 */
+/** 把重启时还排在队列里的消息还原成原文，重新入队（不打扰用户）。 */
+function syntheticQueuedMessage(entry: InflightEntry): NormalizedMessage | undefined {
+  const prompt = (entry.prompt ?? '').trim();
+  if (!entry.senderId || !entry.chatType || !prompt) return undefined;
+  return {
+    messageId: entry.messageId,
+    chatId: entry.chatId,
+    chatType: entry.chatType as NormalizedMessage['chatType'],
+    ...(entry.chatMode ? { chatMode: entry.chatMode } : {}),
+    senderId: entry.senderId,
+    ...(entry.senderName ? { senderName: entry.senderName } : {}),
+    senderType: 'user',
+    senderIsBot: false,
+    content: prompt,
+    rawContentType: 'text',
+    resources: [],
+    mentions: [],
+    mentionAll: false,
+    mentionedBot: true,
+    ...(entry.threadId ? { threadId: entry.threadId } : {}),
+    createTime: Date.now(),
+  };
+}
+
 function syntheticResumeMessage(entry: InflightEntry): NormalizedMessage | undefined {
   const prompt = (entry.prompt ?? entry.promptPreview ?? '').trim();
   if (!entry.senderId || !entry.chatType || !prompt) return undefined;
@@ -1212,33 +1339,60 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
     }
   }
 
-  // Topic upstream context. When the bot is pulled into a topic for the FIRST
-  // time (no session yet for this scope), the topic's earlier messages — the
-  // root question that may never have @-mentioned the bot, plus prior replies —
-  // live nowhere the agent can see them. Fetch them so it isn't blind to what
-  // the user is pointing at. An already-engaged topic keeps that history in its
-  // resumed session, so we skip the fetch there.
+  // 对话上下文：让 agent 看到它被拉进的那段讨论里此前发生过什么。
+  //
+  // 话题（任何群里的 thread）是共享会话（scope=chatId:threadId）：
+  //   - 首次介入时把线程历史（含没 @ bot 的事件缓存）注入一次，之后都在 session 里；
+  //   - 引用消息所在的线程也补一次——引用是「接这条说」的明确信号，前因常在那边。
+  // 群顶层也是共享会话（scope=chatId）：首次注入最近 20 条群消息，之后靠 resume，
+  // 不再每轮重复拉。详见下方 !inThread 分支。
+  const exclude = new Set([...batchIds, ...quoteTargets]);
   let topicContext: QuotedContext[] = [];
-  if (mode === 'topic' && threadId && !sessions.getRaw(scope)) {
-    const exclude = new Set([...batchIds, ...quoteTargets]);
+  // 从话题事件缓存里取出的历史 ID。这些历史在 run 真正执行前只算「读过」不算
+  // 「用掉」；确认本轮开始执行后再 commitTopicBuffer。这样审批拒绝、visitor
+  // 拦截、run 被拒绝/打断/回执抢占时，下一轮重试还能拿到同一段前因。
+  let bufferedTopicIds: string[] = [];
+  // 只有 scope 真的落在话题上（chatId:threadId）才算「在话题里」：普通群的
+  // 顶层消息可能带着自己的 threadId，但会话仍是按人的。
+  const inThread = Boolean(threadId) && scope.endsWith(`:${threadId}`);
+
+  const quoteThreadIds = [
+    ...new Set(
+      quotes.map((q) => q.threadId).filter((id): id is string => Boolean(id) && id !== threadId),
+    ),
+  ];
+  const fetchQuoteThreadContext = async (): Promise<QuotedContext[]> => {
+    const items: QuotedContext[] = [];
+    for (const quoteThreadId of quoteThreadIds) {
+      const quotedThread = await fetchTopicContext(channel, quoteThreadId, {
+        maxMessages: 40,
+        excludeIds: exclude,
+      });
+      if (quotedThread.length > 0) {
+        log.info('topic', 'quote-thread-context-fetched', {
+          scope,
+          threadId: quoteThreadId,
+          count: quotedThread.length,
+        });
+        items.push(...quotedThread);
+      }
+    }
+    return items;
+  };
+
+  if (inThread && threadId && !sessions.getRaw(scope)) {
     // 优先用事件缓存：话题里没 @ bot 的消息也在里面，比 API 拉取更全也更省一次请求。
     // 缓存为空（bridge 刚重启 / 没开 group_msg）才回落 API。
-    topicContext = takeTopicBuffer(scope, exclude);
+    topicContext = peekTopicBuffer(scope, exclude);
     if (topicContext.length > 0) {
-      log.info('topic', 'context-from-buffer', {
-        scope,
-        threadId,
-        count: topicContext.length,
-      });
+      bufferedTopicIds = topicContext.map((item) => item.messageId);
+      log.info('topic', 'context-from-buffer', { scope, threadId, count: topicContext.length });
     } else {
       topicContext = limitContextChars(
-        await fetchTopicContext(channel, threadId, {
-          maxMessages: 40,
-          excludeIds: exclude,
-        }),
+        await fetchTopicContext(channel, threadId, { maxMessages: 40, excludeIds: exclude }),
       );
       if (topicContext.length > 0) {
-        log.info('topic', 'context-fetched', {
+        log.info('topic', 'thread-context-fetched', {
           scope,
           threadId,
           count: topicContext.length,
@@ -1246,13 +1400,26 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
       }
     }
 
-    // 建话题回溯：话题是独立会话，拿不到群顶层的前几轮。补发起人最近 3 分钟
-    // 在群里说过的话，让「群顶层问答 → 回复进话题 → 话题内追问」这条链路不断层。
+    const quotedThread = await fetchQuoteThreadContext();
+    if (quotedThread.length > 0) {
+      topicContext = limitContextChars([...topicContext, ...quotedThread]);
+    }
+
+    // 建话题回溯：话题是独立会话，拿不到群顶层的前几轮。补群里和这次发起
+    // 相关的对话（发起人的发言 + 前后邻域里对方的回答），让「群顶层问答 →
+    // 回复进话题 → 话题内追问」这条链路不断层。
+    // 时间窗只做防呆上限（24h），不做相关性判据；间隔几小时也可能是同一话题。
+    // 右边界用触发消息时间，消息排队或隔一阵才 @ 时不会把前因整段排除。
+    const anchorMs =
+      Number.isFinite(firstMsg.createTime) && firstMsg.createTime > 0
+        ? firstMsg.createTime
+        : undefined;
     const existing = new Set(topicContext.map((item) => item.messageId));
     const groupBackfill = (
       await fetchGroupContext(channel, chatId, firstMsg.senderId, {
         maxMessages: 20,
-        windowMs: 3 * 60_000,
+        windowMs: 24 * 60 * 60_000,
+        ...(anchorMs !== undefined ? { anchorMs } : {}),
         excludeIds: new Set([...exclude, ...existing]),
       })
     ).filter((item) => !existing.has(item.messageId));
@@ -1264,6 +1431,43 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
         count: groupBackfill.length,
       });
     }
+  }
+
+  if (!inThread && mode !== 'p2p') {
+    // 群顶层共享会话（scope=chatId）。这里分两类上下文：
+    //   - 引用所在的另一个线程：用户明确「接这条说」的信号，那段线程不在本 scope
+    //     的 session 历史里，所以每轮按引用补。
+    //   - 群顶层最近 N 条：只在首次（还没有可恢复会话）注入一次。之后都走 resume，
+    //     这段历史已经在 agent 的 session 转录里；每轮再拉只是和 session 历史重复，
+    //     持续烧 token，还可能把排队期间的旧消息重新塞回 prompt。
+    // 按条数取、右边界是触发消息，不按时间窗判断相关性——排队或隔很久才 @ 时
+    // 用「现在」往前推会把真正的前因整段落空。
+    const collected = new Map<string, QuotedContext>();
+    const addContext = (items: QuotedContext[]): void => {
+      for (const item of items) {
+        if (!collected.has(item.messageId)) collected.set(item.messageId, item);
+      }
+    };
+    addContext(await fetchQuoteThreadContext());
+    if (!sessions.getRaw(scope)) {
+      const anchorMs =
+        Number.isFinite(firstMsg.createTime) && firstMsg.createTime > 0
+          ? firstMsg.createTime
+          : undefined;
+      const chatContext = await fetchChatContext(channel, chatId, {
+        maxMessages: 20,
+        ...(anchorMs !== undefined ? { anchorMs } : {}),
+        excludeIds: exclude,
+      });
+      addContext(chatContext);
+      if (chatContext.length > 0) {
+        log.info('topic', 'chat-context-fetched', { scope, chatId, count: chatContext.length });
+      }
+    } else {
+      log.info('topic', 'chat-context-skipped-session', { scope, chatId });
+    }
+    const merged = limitContextChars([...collected.values()]);
+    if (merged.length > 0) topicContext = [...merged, ...topicContext];
   }
 
   // ===== 角色与危险判定（全在本地完成，中控台不启动也照常生效）=====
@@ -1529,6 +1733,12 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
     ...(firstMsg.senderName ? { senderName: firstMsg.senderName } : {}),
     startedAt: new Date().toISOString(),
   });
+  // 到这里本轮 run 已被接受并开始执行：审批拒绝、visitor 拦截、policy 拒绝、
+  // 池满等场景都在 flow.ok 之前 return，不会走到这里。因此这一段话题历史确实
+  // 已经随 prompt 进入 agent，可以按 ID 消费；留着只会在首轮失败重试时重复注入。
+  if (bufferedTopicIds.length > 0) {
+    commitTopicBuffer(scope, bufferedTopicIds);
+  }
   const handle = execution.handle;
   const eventStream = execution.subscribe();
   if (flow.resumeFrom) {

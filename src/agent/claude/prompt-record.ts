@@ -22,8 +22,11 @@ const MAX_SCAN_BYTES = 4 * 1024 * 1024;
  * turn 跑掉，并把它的 `result` 先吐出来。bridge 若把它当成整轮结束，用户的真实
  * 消息就永远没被执行，但界面上却是一张「✅ 已完成」。
  *
- * 判据用转录而不是回复内容：只有真正开始执行的 turn，用户消息才会被写进
- * `~/.claude/projects/<slug>/<sessionId>.jsonl` 的 user 记录。回执 turn 不会写。
+ * 判据用转录而不是回复内容，而且不能只看「user 记录已落盘」——Claude Code 会
+ * 先把排队中的用户消息写进转录，再去跑手上那个回执 turn。真实事故里 bridge
+ * 正是靠「messageId 出现在转录里」认领了回执 turn 的 result，随后 2 秒收进程，
+ * 真正的请求刚发出就被 SIGTERM。所以这里要求这条 user 记录**之后**出现
+ * assistant 记录（有 uuid 时按 parentUuid 精确匹配），才算本轮真的开始了。
  *
  * 只在 spawn 之后新增的字节里找，避免读到旧会话里同名的历史记录。
  */
@@ -57,7 +60,7 @@ export class PromptRecordProbe {
     return this.messageIds.length > 0;
   }
 
-  /** 本轮消息是否已经出现在转录的 user 记录里（= Claude Code 真的开始跑了）。 */
+  /** 本轮消息是否已经真正开始执行（转录里出现了它的 user 记录，且其后有 assistant 记录）。 */
   seen(): boolean {
     if (!this.file || this.messageIds.length === 0) return false;
     let fd: number | undefined;
@@ -69,14 +72,48 @@ export class PromptRecordProbe {
       if (length <= 0) return false;
       const buffer = Buffer.alloc(length);
       readSync(fd, buffer, 0, length, start);
-      const text = buffer.toString('utf8');
-      return this.messageIds.some((id) => text.includes(id));
+      return transcriptHasReply(buffer.toString('utf8'), this.messageIds);
     } catch {
       return false;
     } finally {
       if (fd !== undefined) closeSync(fd);
     }
   }
+}
+
+interface TranscriptRecord {
+  type?: unknown;
+  uuid?: unknown;
+  parentUuid?: unknown;
+}
+
+/**
+ * 转录增量里，本轮 messageId 的 user 记录之后是否已有 assistant 记录。
+ *
+ * 用顺序而不是 `parentUuid` 精确匹配：真实转录里 assistant 的父记录并不总是
+ * 那条 user——中间会插进 `attachment` 之类的记录（user → attachment →
+ * assistant），按 uuid 直连会永远匹配不上，把正在干活的轮次误判成回执。
+ * 回执 turn 的 assistant 记录排在它的 user 记录**之前**，顺序判断能排除它。
+ */
+export function transcriptHasReply(text: string, messageIds: string[]): boolean {
+  if (messageIds.length === 0) return false;
+  let sawOurUser = false;
+  for (const line of text.split('\n')) {
+    if (!line.includes('"type"')) continue;
+    let record: TranscriptRecord;
+    try {
+      record = JSON.parse(line) as TranscriptRecord;
+    } catch {
+      // 并发写入可能截断最后一行；截断行里的信息不完整，跳过即可。
+      continue;
+    }
+    if (record.type === 'user') {
+      if (messageIds.some((id) => line.includes(id))) sawOurUser = true;
+      continue;
+    }
+    if (record.type === 'assistant' && sawOurUser) return true;
+  }
+  return false;
 }
 
 function sizeOf(file: string): number {

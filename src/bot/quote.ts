@@ -23,6 +23,8 @@ export interface QuotedContext {
    * </forwarded_messages>` (capped at 50 items by the SDK). */
   content: string;
   rawContentType: string;
+  /** 这条消息所在的线程（`omt_...`）。引用链靠它找到「前因所在的那段讨论」。 */
+  threadId?: string;
 }
 
 /**
@@ -155,6 +157,10 @@ async function normalizeItemToQuoted(
       // — substitute the raw JSON so Claude can still see what was quoted.
       content: expandInteractiveCard(normalized.content, parent.body?.content),
       rawContentType: parent.msg_type ?? 'text',
+      // ApiMessageItem 的类型省略了 thread_id，但 API 实际会返回。
+      ...((parent as { thread_id?: string }).thread_id
+        ? { threadId: (parent as { thread_id?: string }).thread_id }
+        : {}),
     };
   } catch (err) {
     log.warn('quote', 'normalize-failed', {
@@ -178,19 +184,27 @@ async function normalizeItemToQuoted(
  * the topic is longer). Returns `[]` on any error — context is best-effort.
  */
 /**
- * 建话题回溯：话题首轮没有历史时，把发起人最近在群顶层说过的话补进来。
+ * 拉取群最近的消息（含每个顶层消息下的 `thread_replies`），按时间升序返回。
  *
- * 「群顶层一问一答 → 回复进话题 → 在话题里继续追问」这条链路里，话题是独立
- * 会话（scope=chatId:threadId），拿不到群顶层那段的 session 历史。这里按
- * 「同发起人 + 时间窗口 + 条数上限」回溯，避免把群里其他人的闲聊带进 prompt。
+ * 飞书的 chat 容器列表会带上线程回复，所以一次请求就能拿到群里顶层讨论和
+ * 线程里的问答，不需要再按 thread 单独拉。返回原始 item，由调用方决定过滤规则。
+ * 失败返回 `[]`：上下文是 best-effort，不能挡住 run。
+ *
+ * `anchorMs` 是时间窗口的锚点：取**触发消息的发送时间**而不是「现在」。
+ * 消息可能排队（前面的长任务没跑完）或被用户隔了一阵才 @ 过来，用当前时间
+ * 往前推会把真正的前因整段排除在外。
  */
-export async function fetchGroupContext(
+async function listRecentChatItems(
   channel: LarkChannel,
   chatId: string,
-  senderId: string,
-  opts: { maxMessages: number; windowMs: number; excludeIds?: Set<string> },
-): Promise<QuotedContext[]> {
-  const cutoff = Date.now() - opts.windowMs;
+  opts: {
+    windowMs?: number;
+    endMs?: number;
+    excludeIds?: Set<string>;
+    anchorMs?: number;
+    pageSize?: number;
+  },
+): Promise<ApiMessageItem[]> {
   let items: ApiMessageItem[] = [];
   try {
     const res = await channel.rawClient.im.v1.message.list({
@@ -198,7 +212,11 @@ export async function fetchGroupContext(
         container_id_type: 'chat',
         container_id: chatId,
         sort_type: 'ByCreateTimeDesc',
-        page_size: 50,
+        page_size: opts.pageSize ?? 50,
+        // 以触发消息为右边界：消息排队或隔很久才处理时，「现在」不是锚点。
+        ...(opts.endMs && Number.isFinite(opts.endMs)
+          ? { end_time: String(Math.floor(opts.endMs / 1000)) }
+          : {}),
       },
     });
     const data = (res as { data?: { items?: ApiMessageItem[]; messages?: ApiMessageItem[] } }).data;
@@ -211,25 +229,84 @@ export async function fetchGroupContext(
     return [];
   }
 
+  // 顶层消息与它的线程回复平铺到同一条时间线上。
+  const flat: ApiMessageItem[] = [];
+  for (const item of items) {
+    flat.push(item);
+    const replies = (item as { thread_replies?: ApiMessageItem[] }).thread_replies;
+    if (replies && replies.length > 0) flat.push(...replies);
+  }
+
+  const cutoff = opts.windowMs
+    ? (opts.anchorMs && Number.isFinite(opts.anchorMs) ? opts.anchorMs : Date.now()) -
+      opts.windowMs
+    : 0;
   const exclude = opts.excludeIds ?? new Set<string>();
-  const relevant = items
+  return flat
     .filter((m) => {
       if (!m.message_id || exclude.has(m.message_id)) return false;
       if ((m as { deleted?: boolean }).deleted) return false;
-      if (m.sender?.id !== senderId) return false;
+      if (!cutoff) return true;
       const created = Number(m.create_time);
       return Number.isFinite(created) && created >= cutoff;
     })
-    .slice(0, opts.maxMessages)
-    .reverse();
+    .sort((a, b) => Number(a.create_time) - Number(b.create_time));
+}
+
+/**
+ * 建话题回溯：话题首轮没有历史时，把群里和这次发起相关的对话补进来。
+ *
+ * 「群顶层一问一答 → 回复进话题 → 在话题里继续追问」这条链路里，话题是独立
+ * 会话（scope=chatId:threadId），拿不到群顶层那段的 session 历史。
+ *
+ * 取法不是「只筛发起人」——那样会漏掉一问一答里对方的回答，而那往往才是
+ * 真正前因。改成「对话邻域」：以发起人发言为锚，把它前后 N 条（含线程的
+ * 直接回复）一并纳入，邻域外的闲聊仍被排除。`radius` 默认 2，可配。
+ *
+ * 时间只做防呆上限（调用方传 windowMs，如 24h），不做相关性判据；右边界
+ * `anchorMs` 必须是触发消息的发送时间——消息排队或隔一阵才回复进话题时，
+ * 用「现在」会把真正的前因整段落空。
+ */
+export async function fetchGroupContext(
+  channel: LarkChannel,
+  chatId: string,
+  senderId: string,
+  opts: {
+    maxMessages: number;
+    windowMs: number;
+    anchorMs?: number;
+    radius?: number;
+    excludeIds?: Set<string>;
+  },
+): Promise<QuotedContext[]> {
+  const radius = opts.radius ?? 2;
+  const items = await listRecentChatItems(channel, chatId, {
+    windowMs: opts.windowMs,
+    anchorMs: opts.anchorMs,
+    endMs: opts.anchorMs,
+    excludeIds: opts.excludeIds,
+    pageSize: 100,
+  });
+
+  // 时间线已按 create_time 升序、顶层消息与线程回复平铺。以发起人发言为锚
+  // 标出需要保留的下标窗口，再把窗口内的其他人消息一起带上。
+  const keep = new Set<number>();
+  items.forEach((m, idx) => {
+    if (m.sender?.id !== senderId) return;
+    for (let i = Math.max(0, idx - radius); i <= Math.min(items.length - 1, idx + radius); i++) {
+      keep.add(i);
+    }
+  });
+  const relevant = [...keep]
+    .sort((a, b) => a - b)
+    .map((idx) => items[idx]!)
+    .slice(-opts.maxMessages);
 
   log.info('topic', 'group-context-scan', {
     chatId,
-    total: items.length,
     matched: relevant.length,
-    senderSample: items[0]?.sender?.id ?? '',
-    createSample: items[0]?.create_time ?? '',
-    cutoff,
+    windowMs: opts.windowMs,
+    radius,
   });
 
   const out: QuotedContext[] = [];
@@ -239,6 +316,47 @@ export async function fetchGroupContext(
       return source.map(preExpandInteractive);
     });
     if (quoted) out.push(quoted);
+  }
+  return out;
+}
+
+/**
+ * 普通群的兜底上下文：取**触发消息之前**最近的 N 条群消息（含 thread_replies）。
+ *
+ * 不用时间窗判断「相关性」——时间近不等于同一话题，消息还可能排队或隔很久才
+ * 被 @，时间窗换多大都会误伤。范围改成「条数」，右边界是触发消息本身，
+ * 所以无论延迟多久，前因都在窗口里。
+ *
+ * `excludeSenderId` 用来把「这个人自己刚说的话」挡掉——它们已经在这个人的
+ * session 里，重复注入只会浪费 prompt 预算。
+ */
+export async function fetchChatContext(
+  channel: LarkChannel,
+  chatId: string,
+  opts: {
+    maxMessages: number;
+    /** 右边界：触发消息的发送时间（毫秒）。缺省用当前时间。 */
+    anchorMs?: number;
+    excludeIds?: Set<string>;
+    excludeSenderId?: string;
+  },
+): Promise<QuotedContext[]> {
+  const items = (
+    await listRecentChatItems(channel, chatId, {
+      endMs: opts.anchorMs,
+      ...(opts.excludeIds ? { excludeIds: opts.excludeIds } : {}),
+    })
+  )
+    .filter((m) => !opts.excludeSenderId || m.sender?.id !== opts.excludeSenderId)
+    .slice(-opts.maxMessages);
+
+  const out: QuotedContext[] = [];
+  for (const item of items) {
+    const quoted = await normalizeItemToQuoted(channel, item, async (mid) => {
+      const source = mid === item.message_id ? [item] : await fetchSubTreeItems(channel, mid);
+      return source.map(preExpandInteractive);
+    });
+    if (quoted && quoted.content.trim()) out.push(quoted);
   }
   return out;
 }
@@ -379,15 +497,38 @@ export function recordTopicBuffer(scope: string, msg: NormalizedMessage, botOpen
   if (list.length > TOPIC_BUFFER_MAX) list.splice(0, list.length - TOPIC_BUFFER_MAX);
 }
 
-export function takeTopicBuffer(scope: string, excludeIds: Set<string>): QuotedContext[] {
+/**
+ * 读取话题缓存，但不消费。缓存里是「机器人被拉进话题前」那段没有 @bot 的历史，
+ * 只有新会话首轮才注入；是否真的用掉，要等这一轮 run 确认开始执行后由
+ * `commitTopicBuffer` 决定。读取与消费分开，是为了让 run 被拒绝、打断、回执
+ * 抢占或进程崩溃时，下一轮重试还能拿到同一段历史——否则一次瞬时的审批拒绝
+ * 或重启就会永久丢掉话题前因，而 agent 那时根本没见过这段内容。
+ */
+export function peekTopicBuffer(scope: string, excludeIds: Set<string>): QuotedContext[] {
   const list = topicBufferByScope.get(scope);
   if (!list || list.length === 0) return [];
-  // 消费即清空：这批消息只在新会话建立时注入一次；留在缓存里会在首轮失败重试
-  // 时重复注入，把同一段内容反复塞进 prompt。
-  topicBufferByScope.delete(scope);
   return limitContextChars(
     list.filter((item) => !excludeIds.has(item.messageId)).slice(-TOPIC_CONTEXT_MAX),
   );
+}
+
+/**
+ * 按已注入的 messageId 消费话题缓存。只删真正进了 prompt 的条目：run 执行期间
+ * 新到达的话题消息会继续 recordTopicBuffer 进来，它们属于下一轮，不能在这里
+ * 一起清掉。全部消费完就释放整个 scope 的桶。
+ */
+export function commitTopicBuffer(scope: string, consumedIds: string[]): void {
+  const list = topicBufferByScope.get(scope);
+  if (!list || list.length === 0 || consumedIds.length === 0) return;
+  const consumed = new Set(consumedIds);
+  const rest = list.filter((item) => !consumed.has(item.messageId));
+  if (rest.length === 0) topicBufferByScope.delete(scope);
+  else topicBufferByScope.set(scope, rest);
+}
+
+/** 仅供测试 teardown 清理模块级缓存，避免用例间 scope 复用导致上下文串味。 */
+export function clearTopicBufferForTest(): void {
+  topicBufferByScope.clear();
 }
 
 /**

@@ -103,8 +103,16 @@ function makeTranscript(options: { sessionId: string; cwd: string; existing?: st
   return file;
 }
 
-function transcriptUserLine(content: string): string {
-  return `${JSON.stringify({ type: 'user', message: { role: 'user', content } })}\n`;
+function transcriptUserLine(content: string, uuid?: string): string {
+  return `${JSON.stringify({ type: 'user', ...(uuid ? { uuid } : {}), message: { role: 'user', content } })}\n`;
+}
+
+function transcriptAssistantLine(parentUuid?: string): string {
+  return `${JSON.stringify({
+    type: 'assistant',
+    ...(parentUuid ? { parentUuid } : {}),
+    message: { role: 'assistant', content: [{ type: 'text', text: '好的' }] },
+  })}\n`;
 }
 
 describe('isSubstantiveReply', () => {
@@ -143,6 +151,40 @@ describe('PromptRecordProbe', () => {
     expect(probe.seen()).toBe(false);
 
     appendFileSync(file, transcriptUserLine('om_abc in this turn'));
+    expect(probe.seen()).toBe(false);
+
+    appendFileSync(file, transcriptAssistantLine());
+    expect(probe.seen()).toBe(true);
+  });
+
+  it('does not claim a turn whose assistant record precedes our user record', () => {
+    // 真实事故的顺序：resume 后先跑上一轮的后台任务回执（assistant 记录在前），
+    // 再把排队的用户消息写进转录。此时只看「user 已落盘」会把回执的 result
+    // 认成本轮完成，真正的请求随即被 SIGTERM。
+    const cwd = '/tmp/probe-work-3';
+    const file = makeTranscript({ sessionId: 'sess-probe', cwd });
+    const probe = new PromptRecordProbe(cwd, ['om_ours'], 'sess-probe');
+
+    appendFileSync(file, transcriptAssistantLine('uuid-of-previous-turn'));
+    appendFileSync(file, transcriptUserLine('om_ours in this turn', 'uuid-ours'));
+    expect(probe.seen()).toBe(false);
+  });
+
+  it('sees the reply even when an attachment record sits between user and assistant', () => {
+    // 真实转录里 assistant 的 parentUuid 指向中间那条 attachment，不是 user。
+    // 按 uuid 直连匹配会永远失败——必须按顺序判断。
+    const cwd = '/tmp/probe-work-4';
+    const file = makeTranscript({ sessionId: 'sess-probe', cwd });
+    const probe = new PromptRecordProbe(cwd, ['om_ours'], 'sess-probe');
+
+    appendFileSync(file, transcriptUserLine('om_ours in this turn', 'uuid-ours'));
+    appendFileSync(
+      file,
+      `${JSON.stringify({ type: 'attachment', uuid: 'uuid-attachment', parentUuid: 'uuid-ours' })}\n`,
+    );
+    expect(probe.seen()).toBe(false);
+
+    appendFileSync(file, transcriptAssistantLine('uuid-attachment'));
     expect(probe.seen()).toBe(true);
   });
 });
@@ -158,12 +200,17 @@ describe('ClaudeAdapter no-op retry', () => {
     const child = fakeChildManual();
     child.stdin.on('finish', () => {
       setImmediate(() => {
+        // 回执 turn 的 assistant 记录先落盘，排在用户消息之前；用户消息则在
+        // 回执 result 之前就已排队写进转录——正是这个顺序让「只看 user 是否
+        // 落盘」的判据认错了 turn。
+        appendFileSync(file, transcriptAssistantLine('uuid-of-previous-turn'));
+        appendFileSync(file, transcriptUserLine(prompt, 'uuid-ours'));
         child.stdout.write(`${JSON.stringify({ type: 'system', subtype: 'init', session_id: sessionId })}\n`);
         child.stdout.write(`${JSON.stringify(textLine('收到，上一轮的后台任务被中断了'))}\n`);
         child.stdout.write(`${JSON.stringify(resultLine())}\n`);
         setTimeout(() => {
-          // 第二个 turn 开始执行时，用户消息才会出现在转录里
-          appendFileSync(file, transcriptUserLine(prompt));
+          // 第二个 turn 真正开始回答，assistant 记录才会跟在用户消息后面
+          appendFileSync(file, transcriptAssistantLine('uuid-ours'));
           child.stdout.write(`${JSON.stringify({ type: 'system', subtype: 'init', session_id: sessionId })}\n`);
           child.stdout.write(`${JSON.stringify(textLine('已修复 #267，验证路径:工作台 → 财务确认'))}\n`);
           child.stdout.write(`${JSON.stringify(resultLine())}\n`);
@@ -182,6 +229,85 @@ describe('ClaudeAdapter no-op retry', () => {
     const texts = events.filter((e) => e.type === 'text').map((e) => (e as { delta: string }).delta);
     expect(texts).toEqual(['已修复 #267，验证路径:工作台 → 财务确认']);
     expect(events.some((e) => e.type === 'done')).toBe(true);
+  });
+
+  it('认领回执 turn 之后的工具调用，即使转录还没落盘', async () => {
+    // 长工具（jenkins --watch 之类）期间没有后续事件，如果第一处产出被扣在
+    // buffer 里，卡片会一直停在「思考中」。工具调用是强信号：直接认领并透传。
+    const cwd = '/tmp/probe-work-5';
+    const sessionId = 'sess-probe';
+    const prompt = '继续处理\n<bridge_context>\n{"messageIds":["om_tool"]}\n</bridge_context>';
+    const file = makeTranscript({ sessionId, cwd, existing: transcriptUserLine('old turn') });
+
+    const child = fakeChildManual();
+    child.stdin.on('finish', () => {
+      setImmediate(() => {
+        appendFileSync(file, transcriptAssistantLine('uuid-prev'));
+        appendFileSync(file, transcriptUserLine(prompt, 'uuid-ours'));
+        child.stdout.write(`${JSON.stringify({ type: 'system', subtype: 'init', session_id: sessionId })}\n`);
+        child.stdout.write(`${JSON.stringify(textLine('收到，上一轮的后台任务被中断了'))}\n`);
+        child.stdout.write(`${JSON.stringify(resultLine())}\n`);
+        setTimeout(() => {
+          // 注意：故意不写 assistant 记录，验证「转录没落盘也不卡住」。
+          child.stdout.write(`${JSON.stringify({ type: 'system', subtype: 'init', session_id: sessionId })}\n`);
+          child.stdout.write(
+            `${JSON.stringify({
+              type: 'assistant',
+              message: { content: [{ type: 'tool_use', id: 't1', name: 'Bash', input: {} }] },
+            })}\n`,
+          );
+          child.stdout.write(`${JSON.stringify(resultLine())}\n`);
+          child.stdout.end();
+          child.exitCode = 0;
+          child.emit('exit', 0, null);
+        }, 100);
+      });
+    });
+    spawnMock.spawnProcess.mockReturnValueOnce(child);
+
+    const run = new ClaudeAdapter().run({ runId: 'r1', prompt, cwd, sessionId });
+    const events = await collect(run.events);
+
+    expect(spawnMock.spawnProcess).toHaveBeenCalledTimes(1);
+    expect(events.some((e) => e.type === 'tool_use')).toBe(true);
+    expect(events.some((e) => e.type === 'done')).toBe(true);
+  });
+
+  it('done 时判成回执、退出时才确认是本轮，输出不会丢', async () => {
+    // 真实事故：模型已经回答（20:05:22），但 done 时转录还没落盘，被判成回执
+    // 并清空了缓冲；进程退出时 probe 才看到 assistant，判为本轮——若缓冲已丢，
+    // 卡片就是空的（用户看到「消息被撤回」）。
+    const cwd = '/tmp/probe-work-6';
+    const sessionId = 'sess-late';
+    const prompt = '解释一下\n<bridge_context>\n{"messageIds":["om_late"]}\n</bridge_context>';
+    const file = makeTranscript({ sessionId, cwd, existing: transcriptUserLine('old turn') });
+
+    const child = fakeChildManual();
+    child.stdin.on('finish', () => {
+      setImmediate(() => {
+        appendFileSync(file, transcriptUserLine(prompt, 'uuid-ours'));
+        child.stdout.write(`${JSON.stringify({ type: 'system', subtype: 'init', session_id: sessionId })}\n`);
+        child.stdout.write(`${JSON.stringify(textLine('这是真实回答'))}\n`);
+        child.stdout.write(`${JSON.stringify(resultLine())}\n`);
+        // 落盘延迟超过 done 的 200ms 重试窗口，进程退出前才写入 assistant 记录。
+        setTimeout(() => {
+          appendFileSync(file, transcriptAssistantLine('uuid-ours'));
+          child.stdout.end();
+          child.exitCode = 0;
+          child.emit('exit', 0, null);
+        }, 600);
+      });
+    });
+    spawnMock.spawnProcess.mockReturnValueOnce(child);
+
+    const run = new ClaudeAdapter().run({ runId: 'r1', prompt, cwd, sessionId });
+    const events = await collect(run.events);
+
+    expect(spawnMock.spawnProcess).toHaveBeenCalledTimes(1);
+    const texts = events.filter((e) => e.type === 'text').map((e) => (e as { delta: string }).delta);
+    expect(texts).toEqual(['这是真实回答']);
+    expect(events.some((e) => e.type === 'done')).toBe(true);
+    expect(events.some((e) => e.type === 'error')).toBe(false);
   });
 
   it('retries once when a run ends with only a stats footer', async () => {

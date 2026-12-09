@@ -26,6 +26,7 @@ vi.mock('@larksuite/channel', async (importOriginal) => {
 });
 
 import { startChannel } from '../../../src/bot/channel.js';
+import { clearTopicBufferForTest } from '../../../src/bot/quote.js';
 
 interface MessageHandlerMap {
   message?: (msg: NormalizedMessage) => Promise<void> | void;
@@ -68,6 +69,9 @@ afterEach(async () => {
   vi.useRealTimers();
   sdkMock.channel = undefined;
   sdkMock.createLarkChannel.mockClear();
+  // 话题缓存改为「确认执行后消费」，未走到 run 的用例会留下条目；模块级 Map
+  // 跨用例复用同一 chatId:threadId 会串味，这里显式清掉。
+  clearTopicBufferForTest();
   await Promise.all(cleanups.splice(0).map((cleanup) => cleanup()));
 });
 
@@ -131,6 +135,235 @@ describe('topic message quote handling', () => {
       replyTo: 'om_converted_topic',
       replyInThread: true,
     });
+  });
+
+  it('普通群顶层补的是群最近对话（含线程回复）', async () => {
+    // 群顶层的会话是全群共享的（scope=chatId），但别的群成员没 @ bot 的发言不在
+    // session 里。所以每轮补「这条消息之前最近 20 条」群消息（chat 容器带 thread_replies）。
+    const recent = String(Date.now() - 60_000);
+    const h = await createHarness({
+      chatMode: 'group',
+      threadMessages: [
+        {
+          message_id: 'om_chat_prior',
+          msg_type: 'text',
+          body: { content: JSON.stringify({ text: '前面已经排查过：字段一直存在' }) },
+          sender: { id: 'ou_other', sender_type: 'user' },
+          create_time: recent,
+          thread_id: 'omt_other_thread',
+        },
+        {
+          message_id: 'om_chat_reply',
+          msg_type: 'text',
+          body: { content: JSON.stringify({ text: '这条是那个线程里的回答' }) },
+          sender: { id: 'ou_other', sender_type: 'user' },
+          create_time: recent,
+          thread_id: 'omt_other_thread',
+        },
+      ],
+    });
+
+    await startTestBridge(h);
+
+    await h.channel.handlers.message?.(
+      message({
+        messageId: 'om_group_top_at',
+        rootId: 'om_group_top_at',
+        parentId: 'om_group_top_at',
+        content: '@Bridge 那为什么没拦住',
+      }),
+    );
+    await waitFor(() => h.agent.runOptions.length === 1);
+
+    const calls = h.channel.rawClient.im.v1.message.list.mock.calls.map(
+      (c) => c[0] as { params?: { container_id_type?: string; container_id?: string } } | undefined,
+    );
+    expect(
+      calls.some(
+        (c) =>
+          c?.params?.container_id_type === 'chat' && c?.params?.container_id === 'oc_topic_chat',
+      ),
+    ).toBe(true);
+    const prompt = h.agent.runOptions[0]?.prompt ?? '';
+    expect(prompt).toContain('<topic_context>');
+    expect(prompt).toContain('前面已经排查过：字段一直存在');
+    const block = prompt.slice(prompt.indexOf('<topic_context>'), prompt.indexOf('</topic_context>'));
+    expect(block).not.toContain('om_group_top_at');
+  });
+
+  it('普通群顶层已有会话时不再每轮拉取群最近对话', async () => {
+    // 群顶层会话全群共享（scope=chatId）。首轮注入的最近 20 条已经在 agent 的
+    // session 转录里，后续轮次 resume 同一会话；再拉一遍只是重复注入、烧 token。
+    const h = await createHarness({
+      chatMode: 'group',
+      threadMessages: [
+        {
+          message_id: 'om_chat_prior',
+          msg_type: 'text',
+          body: { content: JSON.stringify({ text: '很久以前的前因' }) },
+          sender: { id: 'ou_other', sender_type: 'user' },
+          create_time: String(Date.now() - 60_000),
+          thread_id: 'omt_other_thread',
+        },
+      ],
+    });
+    h.sessions.set('oc_topic_chat', 'sess_existing', await realpath(h.tmp.workspace));
+
+    await startTestBridge(h);
+
+    await h.channel.handlers.message?.(
+      message({
+        messageId: 'om_group_followup',
+        rootId: 'om_group_followup',
+        parentId: 'om_group_followup',
+        content: '@Bridge 接着说',
+      }),
+    );
+    await waitFor(() => h.agent.runOptions.length === 1);
+
+    const calls = h.channel.rawClient.im.v1.message.list.mock.calls.map(
+      (c) => c[0] as { params?: { container_id_type?: string; container_id?: string } } | undefined,
+    );
+    expect(
+      calls.some(
+        (c) =>
+          c?.params?.container_id_type === 'chat' && c?.params?.container_id === 'oc_topic_chat',
+      ),
+    ).toBe(false);
+    const prompt = h.agent.runOptions[0]?.prompt ?? '';
+    expect(prompt).not.toContain('很久以前的前因');
+  });
+
+  it('普通群里的话题首次介入时注入线程历史', async () => {
+    // 话题会话（chatId:threadId）是全群共享的：首次介入时把线程历史补进去，
+    // 之后追问都在同一个 session 里，不需要每轮再注入。
+    const recent = String(Date.now() - 60_000);
+    const h = await createHarness({
+      chatMode: 'group',
+      threadMessages: [
+        {
+          message_id: 'om_thread_prior',
+          msg_type: 'text',
+          body: { content: JSON.stringify({ text: '话题里前面的结论' }) },
+          sender: { id: 'ou_other', sender_type: 'user' },
+          create_time: recent,
+          thread_id: 'omt_group_thread',
+        },
+      ],
+    });
+
+    await startTestBridge(h);
+
+    await h.channel.handlers.message?.(
+      message({
+        messageId: 'om_at_in_group_thread',
+        rootId: 'om_thread_root',
+        parentId: 'om_thread_root',
+        threadId: 'omt_group_thread',
+        content: '@Bridge 那为什么没拦住',
+      }),
+    );
+    await waitFor(() => h.agent.runOptions.length === 1);
+
+    const calls = h.channel.rawClient.im.v1.message.list.mock.calls.map(
+      (c) => c[0] as { params?: { container_id_type?: string; container_id?: string } } | undefined,
+    );
+    expect(
+      calls.some(
+        (c) =>
+          c?.params?.container_id_type === 'thread' &&
+          c?.params?.container_id === 'omt_group_thread',
+      ),
+    ).toBe(true);
+    const prompt = h.agent.runOptions[0]?.prompt ?? '';
+    expect(prompt).toContain('话题里前面的结论');
+  });
+
+  it('兜底上下文以触发消息时间为右边界，排队后再处理也能带到前因', async () => {
+    // 消息可能排队（前面的长任务没跑完）或隔一阵才被 @，此时「现在往前推」
+    // 会把真正的前因排除掉。右边界必须是这条消息自己的发送时间。
+    const anchor = Date.now() - 25 * 60_000;
+    const prior = String(anchor - 3 * 60_000);
+    const h = await createHarness({
+      chatMode: 'group',
+      threadMessages: [
+        {
+          message_id: 'om_stale_prior',
+          msg_type: 'text',
+          body: { content: JSON.stringify({ text: '半小时前的讨论前因' }) },
+          sender: { id: 'ou_other', sender_type: 'user' },
+          create_time: prior,
+          thread_id: 'omt_stale',
+        },
+      ],
+    });
+
+    await startTestBridge(h);
+
+    await h.channel.handlers.message?.(
+      message({
+        messageId: 'om_late_followup',
+        rootId: 'om_late_followup',
+        parentId: 'om_late_followup',
+        content: '@Bridge 接着刚才那个说',
+        createTime: anchor,
+      }),
+    );
+    await waitFor(() => h.agent.runOptions.length === 1);
+
+    const calls = h.channel.rawClient.im.v1.message.list.mock.calls.map(
+      (c) => c[0] as { params?: { container_id_type?: string; end_time?: string } } | undefined,
+    );
+    const chatCall = calls.find((c) => c?.params?.container_id_type === 'chat');
+    expect(chatCall?.params?.end_time).toBe(String(Math.floor(anchor / 1000)));
+    const prompt = h.agent.runOptions[0]?.prompt ?? '';
+    expect(prompt).toContain('半小时前的讨论前因');
+  });
+
+  it('顺着引用找到被引用消息所在线程，补进上下文', async () => {
+    // 引用是「我要接这条说」的明确信号：前因通常在被引用消息所在的线程里。
+    // 实测案例就是这个形态——同事引用别人的问题新开线程追问。
+    const recent = String(Date.now() - 60_000);
+    const h = await createHarness({
+      chatMode: 'group',
+      rawThreadIds: { om_quoted_msg: 'omt_quoted_thread' },
+      quotedMessages: { om_quoted_msg: '被引用的原问题' },
+      threadMessages: [
+        {
+          message_id: 'om_quoted_thread_reply',
+          msg_type: 'text',
+          body: { content: JSON.stringify({ text: '那个线程里的排查结论' }) },
+          sender: { id: 'ou_bot', sender_type: 'app' },
+          create_time: recent,
+          thread_id: 'omt_quoted_thread',
+        },
+      ],
+    });
+
+    await startTestBridge(h);
+
+    await h.channel.handlers.message?.(
+      message({
+        messageId: 'om_followup_quote',
+        rootId: 'om_quoted_msg',
+        parentId: 'om_quoted_msg',
+        content: '@Bridge 那为什么没拦住',
+      }),
+    );
+    await waitFor(() => h.agent.runOptions.length === 1);
+
+    const calls = h.channel.rawClient.im.v1.message.list.mock.calls.map(
+      (c) => c[0] as { params?: { container_id_type?: string; container_id?: string } } | undefined,
+    );
+    expect(
+      calls.some(
+        (c) =>
+          c?.params?.container_id_type === 'thread' &&
+          c?.params?.container_id === 'omt_quoted_thread',
+      ),
+    ).toBe(true);
+    const prompt = h.agent.runOptions[0]?.prompt ?? '';
+    expect(prompt).toContain('那个线程里的排查结论');
   });
 
   it('backfills a missing threadId in topic groups so the reply threads into the topic', async () => {
@@ -254,6 +487,75 @@ describe('topic message quote handling', () => {
     // it isn't duplicated inside topic_context.
     const topicBlock = prompt.slice(prompt.indexOf('<topic_context>'), prompt.indexOf('</topic_context>'));
     expect(topicBlock).not.toContain('om_at_in_topic');
+  });
+
+  it('话题首轮回溯群顶层：以触发消息为右边界，补发起人和对方的回答，排除远处闲聊', async () => {
+    // 群顶层「一问一答 → 回复进话题」的前因里，对方的回答往往才是关键。旧实现
+    // 只筛发起人 + 3 分钟窗口，既漏掉对方的回答，也会因排队/隔一阵才回复而整段丢。
+    const anchor = 1760000001000;
+    const h = await createHarness({
+      chatMode: 'group',
+      // thread 容器为空 → topicContext 只能靠群顶层回溯补
+      chatMessages: [
+        {
+          message_id: 'om_bf_ask',
+          msg_type: 'text',
+          body: { content: JSON.stringify({ text: '发起人顶层提问' }) },
+          sender: { id: 'ou_user', sender_type: 'user' },
+          create_time: String(anchor - 20 * 60_000),
+        },
+        {
+          message_id: 'om_bf_answer',
+          msg_type: 'text',
+          body: { content: JSON.stringify({ text: '对方的回答是关键前因' }) },
+          sender: { id: 'ou_other', sender_type: 'user' },
+          create_time: String(anchor - 19 * 60_000),
+        },
+        {
+          message_id: 'om_bf_answer2',
+          msg_type: 'text',
+          body: { content: JSON.stringify({ text: '对方补充的细节' }) },
+          sender: { id: 'ou_other', sender_type: 'user' },
+          create_time: String(anchor - 18 * 60_000),
+        },
+        {
+          // 距发起人发言 3 条之外（radius=2），应被排除
+          message_id: 'om_bf_far',
+          msg_type: 'text',
+          body: { content: JSON.stringify({ text: '窗口内的远处闲聊' }) },
+          sender: { id: 'ou_other', sender_type: 'user' },
+          create_time: String(anchor - 17 * 60_000),
+        },
+      ],
+    });
+
+    await startTestBridge(h);
+
+    await h.channel.handlers.message?.(
+      message({
+        messageId: 'om_backfill_at',
+        rootId: 'om_backfill_root',
+        parentId: 'om_backfill_root',
+        threadId: 'omt_backfill_thread',
+        content: '@Bridge 接着刚才那个说',
+        createTime: anchor,
+      }),
+    );
+    await waitFor(() => h.agent.runOptions.length === 1);
+
+    const calls = h.channel.rawClient.im.v1.message.list.mock.calls.map(
+      (c) =>
+        c[0] as { params?: { container_id_type?: string; end_time?: string; page_size?: number } } | undefined,
+    );
+    const chatCall = calls.find((c) => c?.params?.container_id_type === 'chat');
+    expect(chatCall?.params?.end_time).toBe(String(Math.floor(anchor / 1000)));
+    expect(chatCall?.params?.page_size).toBe(100);
+
+    const prompt = h.agent.runOptions[0]?.prompt ?? '';
+    expect(prompt).toContain('发起人顶层提问');
+    expect(prompt).toContain('对方的回答是关键前因');
+    expect(prompt).toContain('对方补充的细节');
+    expect(prompt).not.toContain('窗口内的远处闲聊');
   });
 
   it('does not fetch topic context when the topic session already exists', async () => {
@@ -462,7 +764,10 @@ describe('merge_forward fetch failure', () => {
     await waitFor(() => h.agent.runOptions.length === 1);
 
     expect(h.agent.runOptions).toHaveLength(1);
-    expect(h.channel.sent).toHaveLength(0);
+    // 任务会先 fork 到新话题（发一条占位回复），但不能出现「重新转发」的失败提示。
+    expect(
+      h.channel.sent.filter((s) => JSON.stringify(s.content).includes('重新转发')),
+    ).toHaveLength(0);
   });
 
   it('重启后按 inflight 快照自动继续原任务', async () => {
@@ -513,6 +818,7 @@ async function createHarness(options: {
   quotedMessages?: Record<string, string>;
   rawThreadIds?: Record<string, string>;
   threadMessages?: Array<Record<string, unknown>>;
+  chatMessages?: Array<Record<string, unknown>>;
   agentEvents?: AgentEvent[];
 } = {}):Promise<{
   tmp: TmpProfile;
@@ -602,6 +908,7 @@ function createFakeLarkChannel(options: {
   quotedMessages?: Record<string, string>;
   rawThreadIds?: Record<string, string>;
   threadMessages?: Array<Record<string, unknown>>;
+  chatMessages?: Array<Record<string, unknown>>;
 } = {}):FakeLarkChannel & { handlers: MessageHandlerMap } {
   const handlers: MessageHandlerMap = {};
   const sent: Array<{ chatId: string; content: unknown; options: unknown }> = [];
@@ -612,6 +919,7 @@ function createFakeLarkChannel(options: {
   };
   const rawThreadIds = options.rawThreadIds ?? {};
   const threadMessages = options.threadMessages ?? [];
+  const chatMessages = options.chatMessages;
   return {
     handlers,
     sent,
@@ -622,7 +930,15 @@ function createFakeLarkChannel(options: {
       im: {
         v1: {
           message: {
-            list: vi.fn(async () => ({ data: { items: threadMessages, has_more: false } })),
+            list: vi.fn(async ({ params }: { params?: { container_id_type?: string } } = {}) => ({
+              data: {
+                // chat 容器单独给话题首轮的群顶层回溯用；未指定时沿用旧行为（同一批）
+                items: params?.container_id_type === 'chat' && chatMessages
+                  ? chatMessages
+                  : threadMessages,
+                has_more: false,
+              },
+            })),
           },
           messageReaction: {
             create: vi.fn(async () => ({ data: { reaction_id: 'reaction_1' } })),
@@ -695,6 +1011,7 @@ function message(input: {
   content: string;
   rawContentType?: string;
   mentionedBot?: boolean;
+  createTime?: number;
   mentions?: Array<{ key: string; openId: string; name: string; isBot: boolean }>;
 }): NormalizedMessage {
   const mentionedBot = input.mentionedBot ?? true;
@@ -718,7 +1035,7 @@ function message(input: {
     parentId: input.parentId,
     ...(input.threadId ? { threadId: input.threadId } : {}),
     replyToMessageId: input.parentId,
-    createTime: 1760000001000,
+    createTime: input.createTime ?? 1760000001000,
   } as unknown as NormalizedMessage;
 }
 

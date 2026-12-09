@@ -406,6 +406,9 @@ export class Supervisor {
     await sessions.load();
     const sessionCatalog = new SessionCatalog(`${appPaths.sessionsFile}.catalog.json`);
     await sessionCatalog.load();
+    // 启动时回收一次：归档超 90 天、每 scope 最多 20 条、每 profile 最多 1000 条。
+    // 规则早就定义了但没有任何调用点，文件会随运行无限增长。
+    sessionCatalog.gc();
     const workspaces = new WorkspaceStore(appPaths.workspacesFile);
     await workspaces.load();
 
