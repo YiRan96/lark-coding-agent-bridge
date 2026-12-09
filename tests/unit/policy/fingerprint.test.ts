@@ -37,7 +37,6 @@ describe('policy fingerprint', () => {
     for (const changed of [
       { cwdRealpath: '/repo/other' },
       { sandbox: 'workspace-write' as const },
-      { accessPolicyDigest: digestOf('access-other') },
       { resourceScopeDigest: digestOf('scope-other') },
       { attachmentPolicyShapeDigest: digestOf('attachments-other') },
       { codexHome: '/state/other-codex-home' },
@@ -45,6 +44,26 @@ describe('policy fingerprint', () => {
     ]) {
       expect(policyFingerprint({ ...base, ...changed })).not.toBe(policyFingerprint(base));
     }
+  });
+
+  it('does not take access control lists as a session-identity input', () => {
+    // accessPolicyDigest 仍是公开函数（供 /status 等展示摘要），但它刻意不在
+    // policyFingerprint 的 hash 里：准入名单变化不应翻掉所有 scope 的会话 catalog key。
+    const profile = createDefaultProfileConfig({
+      agentKind: 'claude',
+      accounts: { app: { id: 'cli_test', secret: '${APP_SECRET}', tenant: 'feishu' } },
+    });
+    const before = accessPolicyDigest(profile.access);
+    const after = accessPolicyDigest({
+      ...profile.access,
+      admins: ['ou_new_admin'],
+      allowedUsers: ['ou_new_user'],
+      allowedChats: ['oc_new_chat'],
+      requireMentionInGroup: !profile.access.requireMentionInGroup,
+    });
+    expect(before).not.toBe(after);
+    // 会话身份指纹的输入里根本没有 access 字段，名单怎么变都不影响它。
+    expect(policyFingerprint(baseInput())).toBe(policyFingerprint(baseInput()));
   });
 
   it('ignores runtime owner, timestamp, model, and concrete attachment names or sizes', () => {
@@ -136,7 +155,6 @@ function baseInput(): FingerprintInputV2 {
   return {
     cwdRealpath: '/repo/project',
     sandbox: 'read-only',
-    accessPolicyDigest: digestOf('access'),
     resourceScopeDigest: digestOf('scope'),
     attachmentPolicyShapeDigest: digestOf('attachments'),
     codexHome: '/state/codex-home',

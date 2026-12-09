@@ -99,6 +99,38 @@ describe('run policy', () => {
     });
   });
 
+  it('keeps the session fingerprint stable when only the access allowlists change', () => {
+    const base = baseInput();
+    const baseResult = evaluateRunPolicy(base);
+    const changedResult = evaluateRunPolicy({
+      ...base,
+      profileConfig: profile({
+        access: {
+          admins: ['ou_admin_new'],
+          allowedUsers: ['ou_user_new'],
+          allowedChats: ['oc_chat_new'],
+          requireMentionInGroup: false,
+        },
+      }),
+    });
+
+    expect(baseResult.ok).toBe(true);
+    expect(changedResult.ok).toBe(true);
+    if (!baseResult.ok || !changedResult.ok) throw new Error('expected run policy to allow');
+    expect(changedResult.policyFingerprint).toBe(baseResult.policyFingerprint);
+  });
+
+  it('still changes the session fingerprint when the resource scope changes', () => {
+    const base = baseInput();
+    const baseResult = evaluateRunPolicy(base);
+    const otherChat = evaluateRunPolicy({ ...base, scope: scope({ chatId: 'oc_other' }) });
+
+    expect(baseResult.ok).toBe(true);
+    expect(otherChat.ok).toBe(true);
+    if (!baseResult.ok || !otherChat.ok) throw new Error('expected run policy to allow');
+    expect(otherChat.policyFingerprint).not.toBe(baseResult.policyFingerprint);
+  });
+
   it('fingerprints the attachment policy shape instead of concrete run attachments', () => {
     const noAttachment = evaluateRunPolicy(baseInput());
     const withAcceptedImage = evaluateRunPolicy({
@@ -181,6 +213,7 @@ function profile(options: {
     maxAccess: AccessMode;
   };
   attachments?: Partial<ProfileConfig['attachments']>;
+  access?: Partial<ProfileConfig['access']>;
 } = {}) {
   const cfg = createDefaultProfileConfig({
     agentKind: options.agentKind ?? 'claude',
@@ -195,6 +228,7 @@ function profile(options: {
       ? { codex: { binaryPath: '/usr/local/bin/codex' } }
       : {}),
     permissions: options.permissions,
+    ...(options.access ? { access: options.access } : {}),
   });
   return {
     ...cfg,
