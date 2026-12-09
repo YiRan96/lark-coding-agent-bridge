@@ -421,6 +421,10 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
   // batch (only flushed once 600ms of silence has passed *after* the run).
   // 当前正在跑的批次：同发起人在话题里补发新消息时，用它判断「打断谁」。
   const runningBatchByScope = new Map<string, NormalizedMessage[]>();
+  // 群顶层任务 fork 到话题后，run 的 scope 从 `chatId` 变成 `chatId:threadId`。
+  // intake 靠这张表找到真正的 run：补发消息并入话题（resume 同一 session），
+  // 打断才能命中正在跑的那个 scope。
+  const forkedRunScopes = new Map<string, string>();
   const pending = new PendingQueue(
     DEBOUNCE_MS,
     (scope, batch) => {
@@ -428,6 +432,10 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
     if (!firstMsg) return;
     pending.block(scope);
     runningBatchByScope.set(scope, batch);
+    // fork 之后 run 改在话题 scope 跑，这里先声明，finally 要按同一组 key 收尾。
+    let effectiveScope = scope;
+    let effectiveBatch = batch;
+    let forkRootMessageId: string | undefined;
     // 追踪上下文带全三个 id：派发出去的子进程靠它们定位群/话题/消息
     void withTrace({ chatId: firstMsg.chatId, threadId: firstMsg.threadId, messageId: firstMsg.messageId }, async () => {
       log.info('flush', 'start', {
@@ -455,29 +463,42 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
         }
 
         // 群顶层的任务 fork 到新话题：同一批消息（600ms 静默窗口内）共用一条
-        // 话题根，话题之间互相隔离；判定只看结构，不看内容。fork 放在批处理层
-        // 而不是 intake，是为了让连发的几段消息合并成一个话题。
-        let effectiveScope = scope;
-        let effectiveBatch = batch;
-        if (!firstMsg.threadId && mode !== 'topic' && firstMsg.chatType !== 'p2p') {
-          const forkedThreadId = await forkTaskToTopic(channel, firstMsg);
-          if (forkedThreadId) {
-            effectiveBatch = batch.map((msg) => ({ ...msg, threadId: forkedThreadId }));
-            effectiveScope = `${firstMsg.chatId}:${forkedThreadId}`;
+        // 话题根，话题之间互相隔离。fork 放在批处理层而不是 intake，是为了让
+        // 连发的几段消息合并成一个话题；短问句与闲聊不开话题（回复留在群里）。
+        // 批里只要有一条是任务就开话题：连发的几段话里常有一句是补充说明，
+        // 只看最后一条会把任务误判成闲聊。
+        const hasTask = batch.some((m) => isTaskTurn(String(m.content ?? '')));
+        if (
+          !firstMsg.threadId &&
+          mode !== 'topic' &&
+          firstMsg.chatType !== 'p2p' &&
+          hasTask
+        ) {
+          const forked = await forkTaskToTopic(channel, firstMsg);
+          if (forked) {
+            effectiveBatch = batch.map((msg) => ({ ...msg, threadId: forked.threadId }));
+            effectiveScope = `${firstMsg.chatId}:${forked.threadId}`;
+            forkRootMessageId = forked.rootMessageId;
             recordThreadParticipant({
               chatId: firstMsg.chatId,
-              threadId: forkedThreadId,
+              threadId: forked.threadId,
               senderId: firstMsg.senderId,
               ...(firstMsg.senderName ? { senderName: firstMsg.senderName } : {}),
               ...(firstMsg.senderType ? { senderType: firstMsg.senderType } : {}),
               ...(channel.botIdentity?.openId ? { botOpenId: channel.botIdentity.openId } : {}),
             });
+            // run 的真实 scope 是话题：把话题也阻塞上，run 期间话题里的追问才会
+            // 排队合并，而不是撞上 run-already-active 被拒；群 scope 继续阻塞，
+            // 保持「同一个群同时只跑一个任务」。
+            pending.block(effectiveScope);
+            runningBatchByScope.set(effectiveScope, effectiveBatch);
+            forkedRunScopes.set(scope, effectiveScope);
             // 任务改在话题 scope 跑，入队时按群 scope 落的那条快照要收掉，
             // 否则重启会把同一条消息再投递一次。
             inflight?.dropQueued(scope);
             log.info('intake', 'task-forked-to-topic', {
               scope: effectiveScope,
-              threadId: forkedThreadId,
+              threadId: forked.threadId,
               msgId: firstMsg.messageId,
               batchSize: batch.length,
             });
@@ -500,11 +521,17 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
           scope: effectiveScope,
           mode,
           inflight,
+          ...(forkRootMessageId ? { contextExcludeIds: [forkRootMessageId] } : {}),
         });
       } catch (err) {
         log.fail('flush', err);
       } finally {
         runningBatchByScope.delete(scope);
+        if (effectiveScope !== scope) {
+          runningBatchByScope.delete(effectiveScope);
+          forkedRunScopes.delete(scope);
+          pending.unblock(effectiveScope);
+        }
         pending.unblock(scope);
         log.info('flush', 'end');
       }
@@ -533,6 +560,7 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
           activeRuns,
           pending,
           runningBatchByScope,
+          forkedRunScopes,
           msg,
           controls,
           chatModeCache,
@@ -904,7 +932,7 @@ async function sendForwardFetchFailedHint(
 async function forkTaskToTopic(
   channel: LarkChannel,
   msg: NormalizedMessage,
-): Promise<string | undefined> {
+): Promise<{ threadId: string; rootMessageId: string } | undefined> {
   try {
     const sent = await channel.send(
       msg.chatId,
@@ -912,7 +940,8 @@ async function forkTaskToTopic(
       { replyTo: msg.messageId, replyInThread: true },
     );
     const [item] = await channel.fetchRawMessage(sent.messageId);
-    return (item as { thread_id?: string } | undefined)?.thread_id;
+    const threadId = (item as { thread_id?: string } | undefined)?.thread_id;
+    return threadId ? { threadId, rootMessageId: sent.messageId } : undefined;
   } catch (err) {
     log.warn('intake', 'task-fork-failed', {
       msgId: msg.messageId,
@@ -932,6 +961,8 @@ interface IntakeDeps {
   pending: PendingQueue;
   /** 正在跑的批次（scope → batch），用于「同发起人补发新消息打断当前任务」。 */
   runningBatchByScope: Map<string, NormalizedMessage[]>;
+  /** 群顶层 scope → fork 后的话题 scope，run 期间有效。 */
+  forkedRunScopes: Map<string, string>;
   msg: NormalizedMessage;
   controls: Controls;
   chatModeCache: ChatModeCache;
@@ -958,6 +989,7 @@ async function intakeMessage(deps: IntakeDeps): Promise<void> {
     activeRuns,
     pending,
     runningBatchByScope,
+    forkedRunScopes,
     msg,
     controls,
     chatModeCache,
@@ -990,10 +1022,9 @@ async function intakeMessage(deps: IntakeDeps): Promise<void> {
   }
   // Carry the (possibly backfilled) threadId on the message so the batched
   // flush — which reads `firstMsg.threadId` for reply routing — sees it.
-  const emsg: NormalizedMessage = threadId === msg.threadId ? msg : { ...msg, threadId };
-  // 会话边界只由「真实的群类型」决定：话题群按话题、普通群按人、私聊按 chatId。
-  // threadId 在普通群里只是回复位置（回复到某个话题里），不是会话边界；把它当
-  // 会话 key 会让顶层消息和话题内追问拿到两个 session。
+  let emsg: NormalizedMessage = threadId === msg.threadId ? msg : { ...msg, threadId };
+  // 会话边界：话题群按话题、普通群共享一个群会话、私聊按 chatId。
+  // 普通群里 `chatId:threadId` 是话题内所有人共用的会话。
   const chatMode = resolvedMode === 'topic' ? 'topic' : resolvedMode;
   if (threadId && resolvedMode !== 'topic' && chatModeCache.invalidateForThread(msg.chatId)) {
     // 群可能刚被转成话题群，getChatMode 会滞后：清一次缓存，下条消息重新探测。
@@ -1005,11 +1036,11 @@ async function intakeMessage(deps: IntakeDeps): Promise<void> {
     });
   }
   // 普通群里只有「回复进某个话题」才把 threadId 当会话边界：消息自己就是
-  // 话题根（rootId === messageId）时它属于群顶层，仍按人。话题群不受此限，
-  // 每个话题根本身就是一条独立讨论。
+  // 话题根（rootId === messageId）时，它属于群顶层那一轮任务，不单独成 scope。
+  // 话题群不受此限，每个话题根本身就是一条独立讨论。
   const scopeThreadId =
     chatMode === 'topic' || (threadId && msg.rootId !== msg.messageId) ? threadId : undefined;
-  const scope = scopeIdFor({
+  let scope = scopeIdFor({
     chatId: msg.chatId,
     chatType: msg.chatType,
     mode: chatMode,
@@ -1130,16 +1161,32 @@ async function intakeMessage(deps: IntakeDeps): Promise<void> {
   // 打断—补充—继续：同一发起人的任务还在跑时，新消息直接打断当前运行并接续。
   // 下一轮 resume 同一 session，上一轮的执行记录已在转录里，所以不用把旧输入
   // 重新排队（回灌会让同一批消息被重复执行）。其他人发言不打断，只排队。
-  if (pending.isBlocked(scope) && activeRuns.get(scope)) {
-    const running = runningBatchByScope.get(scope);
+  if (pending.isBlocked(scope)) {
+    // 群顶层任务 fork 之后 run 挂在 `chatId:threadId`，群 scope 上查不到。
+    // 经 forkedRunScopes 找到真正的 run，补充消息才能打断它。
+    const runScope = activeRuns.get(scope) ? scope : forkedRunScopes.get(scope);
+    const running = runScope ? runningBatchByScope.get(runScope) : undefined;
     const runningSender = running?.[running.length - 1]?.senderId;
-    if (runningSender && runningSender === emsg.senderId) {
+    if (runScope && runningSender && runningSender === emsg.senderId) {
       log.info('run', 'interrupt-superseded', {
-        scope,
+        scope: runScope,
+        queuedScope: scope,
         sender: emsg.senderId.slice(-6),
         runningBatchSize: running?.length ?? 0,
       });
-      activeRuns.interrupt(scope);
+      activeRuns.interrupt(runScope);
+      // 补充消息改投正在跑的话题：run 结束后在同一个 session 上 resume。
+      // 留在群 scope 会等下一轮再 fork 出一个新话题，上一轮的执行记录全丢。
+      if (runScope !== scope) {
+        const separator = runScope.indexOf(':');
+        const runThreadId = separator >= 0 ? runScope.slice(separator + 1) : '';
+        if (runThreadId) {
+          threadId = runThreadId;
+          emsg = { ...emsg, threadId };
+          log.info('intake', 'supplement-routed-to-topic', { from: scope, to: runScope });
+          scope = runScope;
+        }
+      }
     }
   }
 
@@ -1269,6 +1316,8 @@ interface RunBatchDeps {
   inflight?: InflightStore;
   /** 重启后自动继续的合成 run：跳过「已开话题」交接通知。 */
   autoResume?: boolean;
+  /** 不进对话上下文的辅助消息（如 fork 话题时发的占位回复）。 */
+  contextExcludeIds?: string[];
 }
 
 async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
@@ -1288,6 +1337,7 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
     scope,
     mode,
     inflight,
+    contextExcludeIds,
   } = deps;
   if (batch.length === 0) return;
   const firstMsg = batch[0];
@@ -1346,14 +1396,14 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
   //   - 引用消息所在的线程也补一次——引用是「接这条说」的明确信号，前因常在那边。
   // 群顶层也是共享会话（scope=chatId）：首次注入最近 20 条群消息，之后靠 resume，
   // 不再每轮重复拉。详见下方 !inThread 分支。
-  const exclude = new Set([...batchIds, ...quoteTargets]);
+  const exclude = new Set([...batchIds, ...quoteTargets, ...(contextExcludeIds ?? [])]);
   let topicContext: QuotedContext[] = [];
   // 从话题事件缓存里取出的历史 ID。这些历史在 run 真正执行前只算「读过」不算
   // 「用掉」；确认本轮开始执行后再 commitTopicBuffer。这样审批拒绝、visitor
   // 拦截、run 被拒绝/打断/回执抢占时，下一轮重试还能拿到同一段前因。
   let bufferedTopicIds: string[] = [];
-  // 只有 scope 真的落在话题上（chatId:threadId）才算「在话题里」：普通群的
-  // 顶层消息可能带着自己的 threadId，但会话仍是按人的。
+  // scope 落在话题上（chatId:threadId）才算「在话题里」：群顶层消息可能带着
+  // 自己的 threadId，但会话 key 仍是 chatId，不能按话题注入。
   const inThread = Boolean(threadId) && scope.endsWith(`:${threadId}`);
 
   const quoteThreadIds = [
@@ -1598,12 +1648,15 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
   // For topic groups: thread the reply so it lands in the same topic as the
   // user's message. Otherwise the SDK posts at top level and the user's
   // topic discussion breaks visually.
-  // 群顶层 @ 消息先本地判一次要不要开话题：私聊不开，话题内的消息继续跟话题，
-  // 默认开、只豁免闲聊与短问句（判据见 topic-rules）。判定纯本地，中控台不在线
-  // 也照常工作。scope 与回复位置无关：普通群按人，顶层消息和话题内追问始终是同一个会话。
+  // 回复位置：私聊不开话题，话题内的消息继续跟话题；群顶层的任务在 flush 阶段
+  // 已经 fork 过话题（batch 的 threadId 被填上），短问句与闲聊没有 threadId，
+  // 回复留在群里。判定纯本地，中控台不在线也照常工作。
   const wantThread =
     lastMsg.chatType !== 'p2p' &&
-    (Boolean(lastMsg.threadId) || isTaskTurn(String(lastMsg.content ?? '')));
+    (Boolean(lastMsg.threadId) ||
+      // 话题群里回复位置由话题决定；拿不到 threadId 时退回群层级，不能凭空
+      // 开一个话题（那会变成脱离原讨论的新话题）。
+      (mode !== 'topic' && isTaskTurn(String(lastMsg.content ?? ''))));
   const sendOpts = {
     replyTo: lastMsg.messageId,
     ...(wantThread ? { replyInThread: true } : {}),
@@ -1647,9 +1700,9 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
     firstMsg.chatType === 'p2p'
       ? canUseDm(controls.profileConfig, controls, firstMsg.senderId)
       : canUseGroup(controls.profileConfig, controls, firstMsg.chatId, firstMsg.senderId);
-  // 普通群的 threadId 只是回复位置，不参与会话身份：写进 policyFingerprint
-  // 会让「顶层任务」和「话题内追问」算出不同的 catalog key，resume 直接失效。
-  // 话题群的 threadId 才是真正的会话边界，保留。
+  // 话题 id 不参与会话身份指纹：它不改变仓库、沙箱或资源边界，写进去只会
+  // 让每个新话题算出不同的 catalog key。话题之间的隔离靠 scopeId 本身
+  // （chatId:threadId），不靠指纹。
   const scopeContext: ScopeContext = {
     source: 'im',
     chatId,

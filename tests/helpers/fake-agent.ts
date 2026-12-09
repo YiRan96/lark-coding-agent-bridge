@@ -19,15 +19,18 @@ class FakeRun implements FakeAgentRun {
   readonly waitForExitResult: boolean;
   #stopped = false;
   #waitForExitCalls = 0;
+  #gate?: Promise<void>;
 
   constructor(
     opts: AgentRunOptions,
     events: readonly AgentEvent[],
     waitForExitResult: boolean,
+    gate?: Promise<void>,
   ) {
     this.runId = opts.runId;
     this.opts = opts;
     this.waitForExitResult = waitForExitResult;
+    this.#gate = gate;
     this.events = this.iterate(events);
   }
 
@@ -49,9 +52,11 @@ class FakeRun implements FakeAgentRun {
   }
 
   private async *iterate(events: readonly AgentEvent[]): AsyncIterable<AgentEvent> {
-    for (const event of events) {
+    for (let i = 0; i < events.length; i += 1) {
       if (this.#stopped) return;
-      yield event;
+      yield events[i]!;
+      // 第一个事件之后挂住：测试需要在 run 进行中投递消息（打断/排队路径）。
+      if (i === 0 && this.#gate) await this.#gate;
     }
   }
 }
@@ -69,6 +74,7 @@ export class FakeAgentAdapter implements AgentAdapter {
   #available: boolean;
   #eventRuns: AgentEvent[][];
   #waitForExitResults: boolean[];
+  #holdFirstRun: { promise: Promise<void>; resolve: () => void } | undefined;
 
   constructor(options: {
     id?: string;
@@ -76,12 +82,27 @@ export class FakeAgentAdapter implements AgentAdapter {
     available?: boolean;
     events?: FakeAgentEvents;
     waitForExit?: boolean | readonly boolean[];
+    /** 首个 run 在第一个事件后挂住，直到 releaseFirstRun()。 */
+    holdFirstRun?: boolean;
   } = {}) {
     this.id = options.id ?? 'fake-agent';
     this.displayName = options.displayName ?? 'Fake Agent';
     this.#available = options.available ?? true;
     this.#eventRuns = normalizeEventRuns(options.events ?? []);
     this.#waitForExitResults = normalizeWaitForExitResults(options.waitForExit);
+    if (options.holdFirstRun) {
+      let resolve!: () => void;
+      const promise = new Promise<void>((done) => {
+        resolve = done;
+      });
+      this.#holdFirstRun = { promise, resolve };
+    }
+  }
+
+  /** 放行首个 run（见 holdFirstRun）。 */
+  releaseFirstRun(): void {
+    this.#holdFirstRun?.resolve();
+    this.#holdFirstRun = undefined;
   }
 
   async isAvailable(): Promise<boolean> {
@@ -93,10 +114,12 @@ export class FakeAgentAdapter implements AgentAdapter {
   }
 
   run(opts: AgentRunOptions): AgentRun {
+    const isFirstRun = this.runOptions.length === 0;
     this.runOptions.push(opts);
     const events = this.#eventRuns.shift() ?? [];
     const waitForExitResult = this.#waitForExitResults.shift() ?? true;
-    const run = new FakeRun(opts, events, waitForExitResult);
+    const gate = isFirstRun ? this.#holdFirstRun?.promise : undefined;
+    const run = new FakeRun(opts, events, waitForExitResult, gate);
     this.runs.push(run);
     return run;
   }

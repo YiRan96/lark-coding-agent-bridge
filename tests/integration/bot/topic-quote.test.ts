@@ -6,7 +6,7 @@ import { createDefaultProfileConfig } from '../../../src/config/profile-schema.j
 import { SessionStore } from '../../../src/session/store.js';
 import { WorkspaceStore } from '../../../src/workspace/store.js';
 import { FakeAgentAdapter } from '../../helpers/fake-agent.js';
-import type { AgentEvent } from '../../../src/agent/types.js';
+import type { FakeAgentEvents } from '../../helpers/fake-agent.js';
 import { createTmpProfile, type TmpProfile } from '../../helpers/tmp-profile.js';
 
 const sdkMock = vi.hoisted(() => ({
@@ -101,8 +101,8 @@ describe('topic message quote handling', () => {
   });
 
   it('普通群里仍按线程回复，且不把线程根当引用注入', async () => {
-    // 普通群里的 threadId 只表示「回复在某个线程里」，不改变会话作用域（按人）；
-    // 线程根是结构锚点，不是用户引用。
+    // 普通群里的 threadId 表示「回复在某个线程里」，话题内共享会话
+    // （chatId:threadId）；线程根是结构锚点，不是用户引用。
     // The agent has to say something for a progress stream to exist at all —
     // see "does not open a progress stream when the agent produces no content".
     const h = await createHarness({
@@ -171,6 +171,8 @@ describe('topic message quote handling', () => {
         rootId: 'om_group_top_at',
         parentId: 'om_group_top_at',
         content: '@Bridge 那为什么没拦住',
+        // 与群消息 fixture 的时间基准一致（上下文只取触发消息之前的内容）。
+        createTime: Date.now(),
       }),
     );
     await waitFor(() => h.agent.runOptions.length === 1);
@@ -549,7 +551,8 @@ describe('topic message quote handling', () => {
     );
     const chatCall = calls.find((c) => c?.params?.container_id_type === 'chat');
     expect(chatCall?.params?.end_time).toBe(String(Math.floor(anchor / 1000)));
-    expect(chatCall?.params?.page_size).toBe(100);
+    // 单页 50 条（接口上限），不够时按 page_token 往前翻。
+    expect(chatCall?.params?.page_size).toBe(50);
 
     const prompt = h.agent.runOptions[0]?.prompt ?? '';
     expect(prompt).toContain('发起人顶层提问');
@@ -595,10 +598,9 @@ describe('topic message quote handling', () => {
     expect(prompt).not.toContain('<topic_context>');
   });
 
-  it('does not open a progress stream when the agent produces no content', async () => {
-    // The SDK starts a stream eagerly and finishes an empty one with its
-    // "(no content)" placeholder, so a content-less run used to post a card and
-    // recall it seconds later. Nothing durable to show → no message at all.
+  it('recalls the early progress stream when the agent produces no content', async () => {
+    // 进程拉起就先建卡（用户能立刻看到「收到了」）；没有正文时这张空卡必须
+    // 在结束时撤回，会话里不留空壳，也不额外发一条空回复。
     const h = await createHarness({
       chatMode: 'group',
       agentEvents: [{ type: 'done', terminationReason: 'normal' }],
@@ -607,15 +609,20 @@ describe('topic message quote handling', () => {
     await startTestBridge(h);
 
     await h.channel.handlers.message?.(
-      message({ messageId: 'om_empty', rootId: 'om_empty', parentId: 'om_empty', content: '@Bridge ping' }),
+      message({
+        messageId: 'om_empty',
+        rootId: 'om_empty',
+        parentId: 'om_empty',
+        // 短问句不开话题，避免 fork 占位回复混进 sent 断言。
+        content: '@Bridge 这个接口要鉴权吗？',
+      }),
     );
     await waitFor(() => h.agent.runOptions.length === 1);
-    // give the (absent) stream and its recall a chance to fire before asserting
-    await new Promise((resolve) => setTimeout(resolve, 80));
+    await waitFor(() => h.channel.recallMessage.mock.calls.length > 0);
 
-    expect(h.channel.streams).toHaveLength(0);
+    expect(h.channel.streams).toHaveLength(1);
+    expect(h.channel.recallMessage).toHaveBeenCalledWith('om_stream_1');
     expect(h.channel.sent).toHaveLength(0);
-    expect(h.channel.recallMessage).not.toHaveBeenCalled();
   });
 
   it('does not recall when the agent produced real content', async () => {
@@ -811,6 +818,150 @@ describe('merge_forward fetch failure', () => {
     expect(notice).toBeDefined();
     expect(JSON.stringify(notice?.content)).toContain('ou_user');
   });
+
+  it('run 进行中，群顶层同发起人的补充消息并入正在跑的话题', async () => {
+    const h = await createHarness({
+      chatMode: 'group',
+      rawThreadIds: { om_sent_1: 'omt_forked' },
+      holdFirstRun: true,
+      agentEvents: [
+        [
+          { type: 'system', sessionId: 'sess-topic' },
+          { type: 'text', delta: '第一轮进行中' },
+          { type: 'done', terminationReason: 'normal' },
+        ],
+        [
+          { type: 'text', delta: '补充已处理' },
+          { type: 'done', terminationReason: 'normal' },
+        ],
+      ],
+    });
+    await startTestBridge(h);
+
+    await h.channel.handlers.message?.(
+      message({
+        messageId: 'om_task',
+        rootId: 'om_task',
+        parentId: 'om_task',
+        content: '把登记表里的备注列去掉',
+      }),
+    );
+    await waitFor(() => h.agent.runOptions.length === 1);
+    await waitFor(() =>
+      h.channel.sent.some((s) => JSON.stringify(s.content).includes('已收到')),
+    );
+
+    // 同一个人在群顶层补一句：不应该撞「已有运行」被拒，也不应该另开话题。
+    await h.channel.handlers.message?.(
+      message({
+        messageId: 'om_supplement',
+        rootId: 'om_supplement',
+        parentId: 'om_supplement',
+        content: '顺便把导入按钮也一起改掉',
+      }),
+    );
+    await new Promise((resolve) => setTimeout(resolve, 80));
+
+    expect(
+      h.channel.sent.some((s) => JSON.stringify(s.content).includes('已有运行')),
+    ).toBe(false);
+    expect(h.agent.runOptions).toHaveLength(1);
+
+    h.agent.releaseFirstRun();
+    await waitFor(() => h.agent.runOptions.length === 2);
+
+    // 补充消息跑在同一个话题 scope：resume 原 session，回复也进话题。
+    expect(h.agent.runOptions[1]?.sessionId).toBe('sess-topic');
+    expect(h.agent.runOptions[1]?.prompt).toContain('导入按钮');
+    expect(
+      h.channel.sent.filter((s) => JSON.stringify(s.content).includes('已收到')),
+    ).toHaveLength(1);
+    const supplementStream = h.channel.streams.at(-1);
+    expect(supplementStream?.options).toMatchObject({ replyInThread: true });
+  });
+
+  it('run 进行中，话题内的追问排队合并而不是被 run-already-active 拒掉', async () => {
+    const h = await createHarness({
+      chatMode: 'group',
+      rawThreadIds: { om_sent_1: 'omt_forked' },
+      holdFirstRun: true,
+      agentEvents: [
+        [{ type: 'system', sessionId: 'sess-topic' }, { type: 'done', terminationReason: 'normal' }],
+        [{ type: 'done', terminationReason: 'normal' }],
+      ],
+    });
+    await startTestBridge(h);
+
+    await h.channel.handlers.message?.(
+      message({
+        messageId: 'om_task',
+        rootId: 'om_task',
+        parentId: 'om_task',
+        content: '把登记表里的备注列去掉',
+      }),
+    );
+    await waitFor(() => h.agent.runOptions.length === 1);
+    await waitFor(() =>
+      h.channel.sent.some((s) => JSON.stringify(s.content).includes('已收到')),
+    );
+
+    await h.channel.handlers.message?.(
+      message({
+        messageId: 'om_follow',
+        rootId: 'om_task',
+        parentId: 'om_sent_1',
+        threadId: 'omt_forked',
+        content: '再补一个：导出也去掉这列',
+      }),
+    );
+    await new Promise((resolve) => setTimeout(resolve, 80));
+
+    expect(
+      h.channel.sent.some((s) => JSON.stringify(s.content).includes('已有运行')),
+    ).toBe(false);
+
+    h.agent.releaseFirstRun();
+    await waitFor(() => h.agent.runOptions.length === 2);
+    expect(h.agent.runOptions[1]?.prompt).toContain('导出也去掉');
+    expect(h.agent.runOptions[1]?.sessionId).toBe('sess-topic');
+  });
+
+  it('群顶层短问句不开话题，任务描述才 fork', async () => {
+    const h = await createHarness({ chatMode: 'group' });
+    await startTestBridge(h);
+
+    await h.channel.handlers.message?.(
+      message({
+        messageId: 'om_question',
+        rootId: 'om_question',
+        parentId: 'om_question',
+        content: '这个接口要鉴权吗？',
+      }),
+    );
+    await waitFor(() => h.agent.runOptions.length === 1);
+    expect(
+      h.channel.sent.filter((s) => JSON.stringify(s.content).includes('已收到')),
+    ).toHaveLength(0);
+
+    const task = await createHarness({
+      chatMode: 'group',
+      rawThreadIds: { om_sent_1: 'omt_forked_task' },
+    });
+    await startTestBridge(task);
+    await task.channel.handlers.message?.(
+      message({
+        messageId: 'om_task_2',
+        rootId: 'om_task_2',
+        parentId: 'om_task_2',
+        content: '把登记表里的备注列去掉',
+      }),
+    );
+    await waitFor(() => task.agent.runOptions.length === 1);
+    const forkMessage = task.channel.sent.find((s) =>
+      JSON.stringify(s.content).includes('已收到'),
+    );
+    expect(forkMessage?.options).toMatchObject({ replyInThread: true });
+  });
 });
 
 async function createHarness(options: {
@@ -819,7 +970,9 @@ async function createHarness(options: {
   rawThreadIds?: Record<string, string>;
   threadMessages?: Array<Record<string, unknown>>;
   chatMessages?: Array<Record<string, unknown>>;
-  agentEvents?: AgentEvent[];
+  agentEvents?: FakeAgentEvents;
+  /** 首个 run 挂住，测试可在 run 进行中投递消息。 */
+  holdFirstRun?: boolean;
 } = {}):Promise<{
   tmp: TmpProfile;
   channel: FakeLarkChannel & { handlers: MessageHandlerMap };
@@ -856,6 +1009,7 @@ async function createHarness(options: {
   const workspaces = new WorkspaceStore(join(tmp.profile, 'workspaces.json'));
   const agent = new FakeAgentAdapter({
     events: options.agentEvents ?? [{ type: 'done', terminationReason: 'normal' }],
+    ...(options.holdFirstRun ? { holdFirstRun: true } : {}),
   });
   const channel = createFakeLarkChannel(options);
   sdkMock.channel = channel;
