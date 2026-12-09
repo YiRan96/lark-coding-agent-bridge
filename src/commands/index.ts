@@ -172,6 +172,7 @@ const handlers: Record<string, Handler> = {
   '/new': handleNew,
   '/reset': handleNew,
   '/cd': handleCd,
+  '/back': handleBack,
   '/ws': handleWs,
   '/resume': handleResume,
   '/status': handleStatus,
@@ -206,6 +207,7 @@ const ADMIN_COMMANDS = new Set([
   '/reconnect',
   '/doctor',
   '/cd',
+  '/back',
   '/ws',
   '/invite',
   '/remove',
@@ -410,8 +412,26 @@ async function handleCd(args: string, ctx: CommandContext): Promise<void> {
   }
   ctx.activeRuns.interrupt(ctx.scope);
   ctx.workspaces.setCwd(ctx.scope, workspace.cwdRealpath);
-  ctx.sessions.clear(ctx.scope);
-  await reply(ctx, `✓ 已切换 cwd 到 \`${workspace.cwdRealpath}\`\n（session 已重置）`);
+  await reply(
+    ctx,
+    `✓ 已切换 cwd 到 \`${workspace.cwdRealpath}\`\n（该项目上次的会话会自动续上；首次进入为新会话）`,
+  );
+}
+
+async function handleBack(_args: string, ctx: CommandContext): Promise<void> {
+  const previous = ctx.workspaces.previousCwd(ctx.scope);
+  if (!previous) {
+    await reply(ctx, '没有可返回的上一个工作目录。');
+    return;
+  }
+  const workspace = await resolveWorkingDirectory(previous);
+  if (!workspace.ok) {
+    await reply(ctx, workspace.userVisible);
+    return;
+  }
+  ctx.activeRuns.interrupt(ctx.scope);
+  ctx.workspaces.setCwd(ctx.scope, workspace.cwdRealpath);
+  await reply(ctx, `✓ 已切回 \`${workspace.cwdRealpath}\`\n（该项目上次的会话会自动续上）`);
 }
 
 async function handleWs(args: string, ctx: CommandContext): Promise<void> {

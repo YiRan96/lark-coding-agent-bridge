@@ -64,7 +64,7 @@ describe('Claude slash command visible behavior', () => {
     expect(h.sessions.getIdleTimeoutMinutes('chat-1')).toBe(15);
   });
 
-  it('handles /cd by requiring absolute paths and resetting session on success', async () => {
+  it('handles /cd by requiring absolute paths and keeping the old project session', async () => {
     const h = await createHarness();
     h.sessions.set('chat-1', 'old-session', '/old');
 
@@ -75,7 +75,24 @@ describe('Claude slash command visible behavior', () => {
     const workspaceRealpath = await realpath(h.tmp.workspace);
     expect(lastMarkdown(h.channel)).toContain(`已切换 cwd 到 \`${workspaceRealpath}\``);
     expect(h.workspaces.cwdFor('chat-1')).toBe(workspaceRealpath);
-    expect(h.sessions.getRaw('chat-1')).toBeUndefined();
+    // 新目录不会续用旧目录的会话；旧项目的会话仍保留，切回去可以继续。
+    expect(h.sessions.resumeFor('chat-1', workspaceRealpath)).toBeUndefined();
+    expect(h.sessions.resumeFor('chat-1', '/old')).toBe('old-session');
+  });
+
+  it('handles /back by returning to the previous directory', async () => {
+    const h = await createHarness();
+    const first = await realpath(h.tmp.workspace);
+    const sub = join(h.tmp.workspace, 'sub');
+    await mkdir(sub);
+
+    h.workspaces.setCwd('chat-1', first);
+    await expect(h.run(`/cd ${sub}`)).resolves.toBe(true);
+    await expect(realpath(sub)).resolves.toBe(h.workspaces.cwdFor('chat-1'));
+
+    await expect(h.run('/back')).resolves.toBe(true);
+    expect(lastMarkdown(h.channel)).toContain('已切回');
+    expect(h.workspaces.cwdFor('chat-1')).toBe(first);
   });
 
   it('handles /ws list, save, use, and remove', async () => {

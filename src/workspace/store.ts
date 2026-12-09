@@ -5,17 +5,38 @@ import { paths } from '../config/paths';
 import { log } from '../core/logger';
 import { writeFileAtomic } from '../platform/atomic-write';
 
+const MAX_RECENT_CWDS = 10;
+
 function normalizeWorkspaceData(parsed: Partial<WorkspaceData>): WorkspaceData {
-  return { chats: parsed.chats ?? {}, named: parsed.named ?? {} };
+  return {
+    chats: parsed.chats ?? {},
+    named: parsed.named ?? {},
+    recent: normalizeRecent(parsed.recent),
+  };
+}
+
+function normalizeRecent(raw: unknown): Record<string, string[]> {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+  const out: Record<string, string[]> = {};
+  for (const [scope, value] of Object.entries(raw)) {
+    if (!Array.isArray(value)) continue;
+    const list = value
+      .filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
+      .slice(0, MAX_RECENT_CWDS);
+    if (list.length > 0) out[scope] = list;
+  }
+  return out;
 }
 
 interface WorkspaceData {
   chats: Record<string, { cwd: string }>;
   named: Record<string, string>;
+  /** 每个 scope 最近访问过的 cwd，新的在前；`/back` 依赖它。 */
+  recent: Record<string, string[]>;
 }
 
 export class WorkspaceStore {
-  private data: WorkspaceData = { chats: {}, named: {} };
+  private data: WorkspaceData = { chats: {}, named: {}, recent: {} };
   private saving: Promise<void> = Promise.resolve();
   private readonly path: string;
   /**
@@ -95,8 +116,38 @@ export class WorkspaceStore {
 
   setCwd(chatId: string, cwd: string): void {
     this.data.chats[chatId] = { cwd };
+    this.recordVisit(chatId, cwd);
     this.mutationSeq += 1;
     this.schedulePersist();
+  }
+
+  /**
+   * 这个 scope 上一个访问过的工作目录（跳过当前目录）。
+   * 历史只由 setCwd 维护，所以 `/cd`、自动切换、`/back` 都会进入同一条链。
+   */
+  previousCwd(scopeId: string): string | undefined {
+    this.reloadIfChanged();
+    const current = this.cwdFor(scopeId);
+    const history = this.historyFor(scopeId);
+    return history.find((cwd) => cwd !== current);
+  }
+
+  private historyFor(scopeId: string): string[] {
+    const direct = this.data.recent[scopeId];
+    if (direct) return direct;
+    if (!scopeId.startsWith('oc_')) return [];
+    const colon = scopeId.indexOf(':');
+    if (colon < 0) return [];
+    return this.data.recent[scopeId.slice(0, colon)] ?? [];
+  }
+
+  private recordVisit(scopeId: string, cwd: string): void {
+    const history = this.data.recent[scopeId] ?? [];
+    if (history[0] === cwd) return;
+    this.data.recent[scopeId] = [cwd, ...history.filter((item) => item !== cwd)].slice(
+      0,
+      MAX_RECENT_CWDS,
+    );
   }
 
   removeCwd(chatId: string): boolean {

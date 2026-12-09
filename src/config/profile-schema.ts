@@ -142,6 +142,14 @@ export interface LarkCliConfig {
   };
 }
 
+/** 项目索引文件位置；缺省时使用本机 my-skills 的默认路径。 */
+export interface ProjectDirectoryConfig {
+  /** 00-project-map.json 的路径。 */
+  mapFile?: string;
+  /** business-words.json 的路径。 */
+  wordsFile?: string;
+}
+
 export interface ProfileConfig {
   schemaVersion: 2;
   agentKind: AgentKind;
@@ -165,6 +173,8 @@ export interface ProfileConfig {
   /** In-meeting agent settings. See {@link MeetingConfig}. */
   meeting: MeetingConfig;
   larkCli: LarkCliConfig;
+  /** 项目索引位置；缺省时使用内置默认路径。 */
+  projects?: ProjectDirectoryConfig;
 }
 
 /**
@@ -243,6 +253,7 @@ export function normalizeProfileConfig(input: unknown): ProfileConfig {
     comments?: unknown;
     meeting?: unknown;
     larkCli?: unknown;
+    projects?: unknown;
   };
 
   if (raw.schemaVersion !== 2) {
@@ -270,6 +281,7 @@ export function normalizeProfileConfig(input: unknown): ProfileConfig {
   const comments = normalizeComments(raw.comments);
   const meeting = normalizeMeeting(raw.meeting);
   const larkCli = normalizeLarkCli(raw.larkCli);
+  const projects = normalizeProjects(raw.projects);
 
   return {
     schemaVersion: 2,
@@ -295,6 +307,19 @@ export function normalizeProfileConfig(input: unknown): ProfileConfig {
     comments,
     meeting,
     larkCli,
+    ...(projects ? { projects } : {}),
+  };
+}
+
+function normalizeProjects(input: unknown): ProjectDirectoryConfig | undefined {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) return undefined;
+  const raw = input as { mapFile?: unknown; wordsFile?: unknown };
+  const mapFile = typeof raw.mapFile === 'string' ? raw.mapFile.trim() : '';
+  const wordsFile = typeof raw.wordsFile === 'string' ? raw.wordsFile.trim() : '';
+  if (!mapFile && !wordsFile) return undefined;
+  return {
+    ...(mapFile ? { mapFile } : {}),
+    ...(wordsFile ? { wordsFile } : {}),
   };
 }
 

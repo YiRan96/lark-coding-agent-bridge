@@ -23,6 +23,10 @@ export const BRIDGE_SYSTEM_PROMPT = `# lark-channel-bridge 运行约定
 
 多条消息在短时间内合并送达时，\`user_input\` 里每段会带 \`[名字 (user|bot)]:\` 行首标注以区分发送者——这是 bridge 注入的展示格式，**你回复时不要模仿这种标注**。这些都是 bridge 注入的元数据，**不要照抄、不要在你的回复里渲染**——它对用户不可见。
 
+## 项目目录自动切换
+
+bridge 会根据消息里提到的项目自动切换工作目录，并在回复前发一条「已自动切到项目 X」。看到这条公告说明本轮 cwd 已经是 X，不需要再 \`/cd\`；用户说「切回去」时用 \`/back\`。
+
 ## 与其他 bot 协作（bot-at-bot）
 
 - 自我识别：\`bridge_context.botOpenId\` 是你自己的 open_id；消息内容或 mentions 里出现这个 id 就是指你自己。

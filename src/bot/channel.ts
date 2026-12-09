@@ -4,6 +4,7 @@ import type {
   NormalizedMessage,
 } from '@larksuite/channel';
 import { createLarkChannel } from '@larksuite/channel';
+import { statSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { claudeCapability, codexCapability } from '../agent/capability';
 import { modelLabel, normalizeModelSelection, resolveModelArg } from '../agent/models';
@@ -56,6 +57,8 @@ import {
   toPromptAttachment,
 } from '../media/attachment';
 import { canUseDm, canUseGroup, requireMentionForChat } from '../policy/access';
+import { loadProjectIndex } from '../project';
+import { decideProjectSwitch } from '../project/detect';
 import { memberOf } from './access';
 import { isTaskTurn } from './topic-rules';
 import { scopeIdFor } from './scope';
@@ -1661,6 +1664,60 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
     replyTo: lastMsg.messageId,
     ...(wantThread ? { replyInThread: true } : {}),
   };
+
+  // 项目自动切换：消息里唯一命中的项目与当前 cwd 不一致时，先切目录再启动 run。
+  // 只在本人/可编辑成员的消息上生效——访客与只读成员不能靠一句话把共享会话搬到别的仓库。
+  if (fromOwner || memberCanEdit) {
+    const projectIndex = loadProjectIndex(controls.profileConfig.projects);
+    const currentCwd = workspaces.cwdFor(scope);
+    const directText = [
+      ...batch.map((msg) => String(msg.content ?? '')),
+      ...quotes.map((quote) => quote.content),
+    ].join('\n');
+    let decision = decideProjectSwitch(projectIndex, currentCwd, directText);
+    // 本批消息没提项目时，用话题首条兜底（「这个怎么修」这类追问）。群顶层拿到的是
+    // 最近群消息，首条未必与当前任务相关，不做兜底。
+    const inThreadScope = Boolean(threadId) && scope.endsWith(`:${threadId}`);
+    if (!decision.switch && decision.reason === 'none' && inThreadScope && topicContext[0]?.content) {
+      decision = decideProjectSwitch(projectIndex, currentCwd, topicContext[0].content);
+    }
+    if (decision.switch) {
+      if (!isUsableDirectory(decision.to.path)) {
+        log.warn('project', 'target-unavailable', {
+          scope,
+          project: decision.to.name,
+          path: decision.to.path,
+        });
+        try {
+          await channel.send(
+            chatId,
+            { markdown: `项目「${decision.to.name}」的目录不可用，仍在当前目录运行。` },
+            sendOpts,
+          );
+        } catch (err) {
+          log.warn('project', 'notice-failed', { err: String(err) });
+        }
+      } else {
+        workspaces.setCwd(scope, decision.to.path);
+        log.info('project', 'auto-switch', {
+          scope,
+          project: decision.to.name,
+          path: decision.to.path,
+          matched: decision.matchedWords,
+        });
+        try {
+          await channel.send(
+            chatId,
+            { markdown: `已自动切到项目「${decision.to.name}」` },
+            sendOpts,
+          );
+        } catch (err) {
+          log.warn('project', 'notice-failed', { err: String(err) });
+        }
+      }
+    }
+  }
+
   const autoMentionIds = buildAutoMentionIds({
     chatId,
     chatType: lastMsg.chatType,
@@ -2772,6 +2829,14 @@ function scheduleWorkingReactionCleanup(
 
 function delay(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function isUsableDirectory(path: string): boolean {
+  try {
+    return statSync(path).isDirectory();
+  } catch {
+    return false;
+  }
 }
 
 function buildPrompt(
