@@ -124,6 +124,11 @@ interface DangerRule {
   tierInTest?: 'gate' | 'confirm';
   /** 命中即放过：问「怎么发版」「上次发版记录」这类是在咨询，不是要执行。多条任一命中即放过。 */
   unless?: RegExp | RegExp[];
+  /**
+   * 只拦命令句：动作词落在描述现状的句子里（「生产部署的是 release/v9.0」）时放过。
+   * 删库、强推这类不可逆动作不设此开关，陈述语气也照样拦。
+   */
+  requireImperative?: boolean;
 }
 
 // 查询/排查语境，以及「不要发版」这类否定指令：说明用户在问原因或明确禁止
@@ -136,10 +141,20 @@ const DANGER_QUERY_OR_NEGATION =
 const DANGER_NEGATION_OR_QUESTION =
   /怎么|如何|为什么|为何|吗|(?:不要|不用|无需|别|勿|禁止|不需要)[^。！？!?；;\n]{0,10}(?:删除|删掉|清空|删库|强推|重置|改权限|加管理员|提权|迁移)/;
 
-// 完成时态：动作已经发生，是在描述状态而不是请求执行。没有这条时，
-// 「前端发版了，那上面的账号浏览器调试」会被判成发版审批。
-const DANGER_COMPLETED =
-  /(?:已|刚|刚刚)(?:发版|上线|部署|发布|回滚)|(?:发版|上线|部署|发布|回滚)(?:了|过|后|完|之后)/;
+// 描述现状的句子带着判断/名词化成分（「生产部署的是 release/v9.0 的版本」）或完成态
+// （「发版了」「已经上线」），是在陈述状态而不是请求执行。祈使信号优先——「发版后要验证」
+// 仍按指令处理。
+const DANGER_STATEMENT = /的|是|了|过|已|才|还|没有|版本|节点|后/;
+const DANGER_IMPERATIVE = /吧|帮我|给我|请|直接|去|一下|要|需要|赶紧|马上|务必/;
+
+// 判定按子句进行：命中的动作必须在命令句里，环境档位也只取动作所在句子。
+// 整条消息里同时提到测试与正式环境时，旧实现会把长消息一律按正式处理。
+const DANGER_SENTENCE_SPLIT = /[。！？!?；;，,\n]+/;
+
+function isImperativeSentence(sentence: string): boolean {
+  if (DANGER_IMPERATIVE.test(sentence)) return true;
+  return !DANGER_STATEMENT.test(sentence);
+}
 
 const DANGER_RULES: DangerRule[] = [
   {
@@ -161,23 +176,33 @@ const DANGER_RULES: DangerRule[] = [
     unless: DANGER_NEGATION_OR_QUESTION,
   },
   {
+    label: '合并到生产分支',
+    re: /(?:pick|cherry-pick|合并|合入|挑选|挑)[^。！？!?；;，,\n]{0,12}(?:生产|正式|release)/i,
+    tier: 'gate',
+    requireImperative: true,
+    unless: DANGER_QUERY_OR_NEGATION,
+  },
+  {
     label: '正式环境发版',
     re: /(?:正式|生产|prod)[^。！？!?；;，,\n]{0,12}(?:发版|上线|部署|发布)|(?:发版|上线|部署|发布)[^。！？!?；;，,\n]{0,12}(?:正式|生产|prod)|(?:发|推|上)[^。！？!?；;，,\n]{0,6}(?:正式|生产|prod)|deploy.*prod/i,
     tier: 'gate',
-    unless: [DANGER_QUERY_OR_NEGATION, DANGER_COMPLETED],
+    requireImperative: true,
+    unless: DANGER_QUERY_OR_NEGATION,
   },
   {
     label: '发布上线',
     re: /发版|上线|部署|发布|回滚/i,
     tier: 'gate',
     tierInTest: 'confirm',
-    unless: [DANGER_QUERY_OR_NEGATION, DANGER_COMPLETED],
+    requireImperative: true,
+    unless: DANGER_QUERY_OR_NEGATION,
   },
   {
     label: '服务操作',
     re: /重启|停服|停止服务|kill\s|关机/i,
     tier: 'gate',
     tierInTest: 'confirm',
+    requireImperative: true,
     // 「重启后 / 已经重启过 / 重启完了」是在描述状态，不是要执行动作。
     // 不排掉的话，聊一句「bridge 重启后还是老样子」就会被拦下来等审批。
     unless: /重启(?:后|过|了|完|之后)|已重启|刚重启|重启的|怎么|如何|为什么|为何|排查|检查|查一下|定位|原因/,
@@ -200,11 +225,28 @@ function matchesUnless(unless: RegExp | RegExp[] | undefined, text: string): boo
   return patterns.some((re) => re.test(text));
 }
 
+function dangerRuleHits(rule: DangerRule, sentence: string): boolean {
+  if (!rule.re.test(sentence)) return false;
+  if (matchesUnless(rule.unless, sentence)) return false;
+  if (rule.requireImperative && !isImperativeSentence(sentence)) return false;
+  return true;
+}
+
 export function dangerHitOf(text: string): { label: string; tier: 'gate' | 'confirm' } | null {
-  const rule = DANGER_RULES.find((item) => item.re.test(text) && !matchesUnless(item.unless, text));
-  if (!rule) return null;
-  const testEnv = TEST_ENV_HINT.test(text) && !PROD_ENV_HINT.test(text);
-  return { label: rule.label, tier: testEnv && rule.tierInTest ? rule.tierInTest : rule.tier };
+  const sentences = text
+    .split(DANGER_SENTENCE_SPLIT)
+    .map((sentence) => sentence.trim())
+    .filter(Boolean);
+  for (const rule of DANGER_RULES) {
+    for (const sentence of sentences) {
+      if (!dangerRuleHits(rule, sentence)) continue;
+      // 档位优先取动作所在句子：句子没提环境时回退整条消息；两边都提到按正式处理。
+      const sentenceTestEnv = TEST_ENV_HINT.test(sentence) && !PROD_ENV_HINT.test(sentence);
+      const testEnv = sentenceTestEnv || (TEST_ENV_HINT.test(text) && !PROD_ENV_HINT.test(text));
+      return { label: rule.label, tier: testEnv && rule.tierInTest ? rule.tierInTest : rule.tier };
+    }
+  }
+  return null;
 }
 
 const BRIDGE_AGENT_INSTRUCTIONS = [
