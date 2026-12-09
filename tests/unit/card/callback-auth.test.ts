@@ -58,6 +58,17 @@ describe('CallbackAuth', () => {
     ).toMatchObject({ ok: false });
   });
 
+  it('skips the operator check when the caller passes null', async () => {
+    // 管理员终止他人发起的任务：token 的 o 是发起人，点击者不是同一个人，
+    // 由调用方先做过管理员判定后再放行这一项。
+    const h = await harness();
+    const token = h.auth.sign(baseSignInput());
+
+    expect(
+      h.auth.verify(token, { ...baseExpected(), operatorOpenId: null }),
+    ).toMatchObject({ ok: true });
+  });
+
   it('rejects expired tokens', async () => {
     const h = await harness({ now: 1000 });
     const token = h.auth.sign({ ...baseSignInput(), ttlMs: 10 });

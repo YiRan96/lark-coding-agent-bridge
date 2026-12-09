@@ -28,7 +28,8 @@ export interface CallbackVerifyExpected {
   runId: string;
   scope: string;
   chatId: string;
-  operatorOpenId: string;
+  /** 操作者 open_id；传 null 表示不校验这一项（管理员终止他人任务时使用）。 */
+  operatorOpenId: string | null;
   action: string;
   policyFingerprint: string;
 }
@@ -162,7 +163,7 @@ function matchesExpected(
     payload.r === expected.runId &&
     payload.s === expected.scope &&
     payload.c === expected.chatId &&
-    payload.o === expected.operatorOpenId &&
+    (expected.operatorOpenId === null || payload.o === expected.operatorOpenId) &&
     payload.a === expected.action &&
     payload.fp === expected.policyFingerprint
   );

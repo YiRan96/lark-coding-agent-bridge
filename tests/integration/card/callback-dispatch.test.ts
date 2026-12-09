@@ -117,6 +117,48 @@ describe('signed card callback dispatch', () => {
     expect(activeRun.stopped).toBe(true);
   });
 
+  it('lets the owner stop a run started by someone else', async () => {
+    // 话题/群卡片人人都看得见，owner 与管理员也可以点终止；token 里的 o 是
+    // 发起人，不能因为「点的人不是发起人」就把管理员挡在 context-mismatch。
+    const h = await createHarness();
+    const userScope = 'oc_group:user:ou_initiator';
+    const activeRun = h.agent.run({ runId: 'run-active', prompt: 'running' }) as FakeAgentRun;
+    h.activeRuns.register(userScope, activeRun);
+
+    await h.dispatch(
+      {
+        cmd: 'stop',
+        by: 'ou_initiator',
+        __bridge_cb: true,
+        bridge_token: h.token('stop', { scope: userScope, operatorOpenId: 'ou_initiator' }),
+      },
+      undefined,
+      { operator: 'ou_owner' },
+    );
+
+    expect(activeRun.stopped).toBe(true);
+  });
+
+  it('keeps denying a regular member stopping someone else’s run', async () => {
+    const h = await createHarness();
+    const userScope = 'oc_group:user:ou_initiator';
+    const activeRun = h.agent.run({ runId: 'run-active', prompt: 'running' }) as FakeAgentRun;
+    h.activeRuns.register(userScope, activeRun);
+
+    await h.dispatch(
+      {
+        cmd: 'stop',
+        by: 'ou_initiator',
+        __bridge_cb: true,
+        bridge_token: h.token('stop', { scope: userScope, operatorOpenId: 'ou_initiator' }),
+      },
+      undefined,
+      { operator: 'ou_operator' },
+    );
+
+    expect(activeRun.stopped).toBe(false);
+  });
+
   it('rejects bridge callbacks when callback auth is unavailable', async () => {
     const h = await createHarness({ callbackAuth: false });
     const activeRun = h.agent.run({ runId: 'run-active', prompt: 'running' }) as FakeAgentRun;
@@ -142,7 +184,11 @@ type Harness = {
   controls: Controls;
   pending: PendingQueue;
   auth: CallbackAuth;
-  dispatch(value: Record<string, unknown>, formValue?: Record<string, unknown>): Promise<void>;
+  dispatch(
+    value: Record<string, unknown>,
+    formValue?: Record<string, unknown>,
+    opts?: { operator?: string },
+  ): Promise<void>;
   token(
     action: string,
     overrides?: { operatorOpenId?: string; nonce?: string; scope?: string },
@@ -218,10 +264,10 @@ async function createHarness(
         ttlMs: 60_000,
       });
     },
-    dispatch: (value, formValue) =>
+    dispatch: (value, formValue, dispatchOpts) =>
       handleCardAction({
         channel: channel as unknown as Parameters<typeof handleCardAction>[0]['channel'],
-        evt: cardEvent(value, formValue),
+        evt: cardEvent(value, formValue, dispatchOpts?.operator),
         sessions,
         workspaces,
         activeRuns,
@@ -238,13 +284,14 @@ async function createHarness(
 function cardEvent(
   value: Record<string, unknown>,
   formValue?: Record<string, unknown>,
+  operator = 'ou_operator',
 ): CardActionEvent {
   return {
     action: { value },
     chatId: 'oc_group',
     messageId: 'om_card',
     operator: {
-      openId: 'ou_operator',
+      openId: operator,
       name: 'Operator',
     },
     raw: formValue ? { action: { form_value: formValue } } : undefined,

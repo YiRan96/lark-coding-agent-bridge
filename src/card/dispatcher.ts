@@ -101,23 +101,31 @@ export async function handleCardAction(deps: CardDispatchDeps): Promise<void> {
 
   const cmd = typeof payload.cmd === 'string' ? payload.cmd : '';
   if (cmd) {
-    if (isSignedBridgeCallback(payload) && !verifyBridgeToken(deps, payload, scope, cmd)) {
-      return;
-    }
-    log.info('cardAction', 'cmd', { cmd, scope });
-
     // 「终止」只认发起人：卡片在群里人人可见，别人点一下就能停掉别人的任务。
     // owner 与管理员仍可终止他人发起的任务。旧卡片没有 by 字段，按放行处理。
-    if (
-      cmd === 'stop' &&
-      typeof payload.by === 'string' &&
-      payload.by &&
-      operatorId !== payload.by &&
-      !canRunAdminCommand(deps.controls.profileConfig, deps.controls, operatorId).ok
-    ) {
+    //
+    // 操作者判定必须排在 token 校验之前：token 里的 o 是**发起人**，
+    // owner/管理员点的却是别人的卡片，先校验 o 会把这类合法点击判成
+    // context-mismatch，表现为「点了终止没反应」。
+    const operatorIsAdmin = canRunAdminCommand(
+      deps.controls.profileConfig,
+      deps.controls,
+      operatorId,
+    ).ok;
+    const stopByOthers =
+      cmd === 'stop' && typeof payload.by === 'string' && Boolean(payload.by) && operatorId !== payload.by;
+    if (stopByOthers && !operatorIsAdmin) {
       log.info('cardAction', 'skip-stop-not-owner', { operator: operatorId.slice(-6) });
       return;
     }
+
+    if (
+      isSignedBridgeCallback(payload) &&
+      !verifyBridgeToken(deps, payload, scope, cmd, { allowOperatorOverride: stopByOthers })
+    ) {
+      return;
+    }
+    log.info('cardAction', 'cmd', { cmd, scope });
 
     const msg = makeFakeMsg(deps.evt, threadId);
 
@@ -254,6 +262,7 @@ function verifyBridgeToken(
   payload: Record<string, unknown>,
   scope: string,
   action: string,
+  opts: { allowOperatorOverride?: boolean } = {},
 ): boolean {
   const token = typeof payload.bridge_token === 'string' ? payload.bridge_token : '';
   const active = deps.activeRuns.get(scope);
@@ -262,22 +271,28 @@ function verifyBridgeToken(
     log.warn('callback', 'denied', { scope, action, reason: 'missing-token-or-run' });
     return false;
   }
-  const result = deps.callbackAuth.verify(token, {
+  const expected = {
     runId: active.run.runId,
     scope,
     chatId: deps.evt.chatId,
-    operatorOpenId: deps.evt.operator.openId,
+    // 管理员终止他人的任务时 token 里的 o 仍是发起人；操作者授权已在
+    // handleCardAction 里按 by + 管理员身份判定过，这里只校验 token 归属。
+    operatorOpenId: opts.allowOperatorOverride ? null : deps.evt.operator.openId,
     action,
     policyFingerprint:
       deps.callbackPolicyFingerprintForScope?.(scope) ??
       deps.callbackPolicyFingerprint ??
       '',
-  });
+  };
+  const result = deps.callbackAuth.verify(token, expected);
   if (!result.ok) {
     log.info('cardAction', 'skip-callback-auth-failed', {
       scope,
       action,
       reason: result.reason,
+      // 只记是哪一项对不上：context-mismatch 本身不说是哪个字段，
+      // 排查时得从“点了没反应”一路翻回签名参数。
+      mismatch: mismatchFields(deps, token, expected),
     });
     log.warn('callback', 'denied', { scope, action, reason: result.reason });
     return false;
@@ -287,6 +302,33 @@ function verifyBridgeToken(
 
 function isSignedBridgeCallback(payload: Record<string, unknown>): boolean {
   return BRIDGE_CALLBACK_MARKER in payload || typeof payload.bridge_token === 'string';
+}
+
+/** 只返回对不上的字段名，用于把 context-mismatch 拆成可排查的线索。 */
+function mismatchFields(
+  deps: CardDispatchDeps,
+  token: string,
+  expected: {
+    runId: string;
+    scope: string;
+    chatId: string;
+    operatorOpenId: string | null;
+    action: string;
+    policyFingerprint: string;
+  },
+): string[] {
+  const signed = deps.callbackAuth?.decodeVerified(token);
+  if (!signed) return ['token'];
+  const fields: string[] = [];
+  if (signed.r !== expected.runId) fields.push('runId');
+  if (signed.s !== expected.scope) fields.push('scope');
+  if (signed.c !== expected.chatId) fields.push('chatId');
+  if (expected.operatorOpenId !== null && signed.o !== expected.operatorOpenId) {
+    fields.push('operator');
+  }
+  if (signed.a !== expected.action) fields.push('action');
+  if (signed.fp !== expected.policyFingerprint) fields.push('policyFingerprint');
+  return fields;
 }
 
 /** Turn a button payload like {cmd:'ws.use', name:'proj-a'} into the arg
