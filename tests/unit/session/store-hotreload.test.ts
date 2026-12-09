@@ -33,6 +33,29 @@ describe('store hot reload', () => {
     expect(store.resumeFor('chat1', '/x')).toBe('sid-a');
   });
 
+  it('session: 改动还没落盘时不被磁盘旧快照重载冲掉', async () => {
+    const file = fresh('sessions.json', '{}');
+    const store = new SessionStore(file);
+    await store.load();
+    store.set('chat1', 'sid-a', '/x'); // 落盘是异步的，此刻还没写完
+    // 磁盘上换成另一个旧快照（内容哈希不同，旧实现会据此重载并丢掉 sid-a）
+    writeFileSync(file, ' {}\n');
+    expect(store.resumeFor('chat1', '/x')).toBe('sid-a');
+    await store.flush();
+    expect(store.resumeFor('chat1', '/x')).toBe('sid-a');
+  });
+
+  it('workspace: 改动还没落盘时不被磁盘旧快照重载冲掉', async () => {
+    const file = fresh('workspaces.json', '{"chats":{},"named":{}}');
+    const store = new WorkspaceStore(file);
+    await store.load();
+    store.setCwd('chat1', '/x');
+    writeFileSync(file, '{"chats":{},"named":{}}\n');
+    expect(store.cwdFor('chat1')).toBe('/x');
+    await store.flush();
+    expect(store.cwdFor('chat1')).toBe('/x');
+  });
+
   it('workspace: 外部写入立即生效', async () => {
     const file = fresh('workspaces.json', '{"chats":{},"named":{}}');
     const store = new WorkspaceStore(file);

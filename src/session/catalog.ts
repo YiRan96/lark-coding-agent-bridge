@@ -71,6 +71,14 @@ export class SessionCatalog {
    * 记下来，下次就漏重载。hash 没有这两个问题，小文件多算一次 sha1 完全可以接受。
    */
   private lastHash: string | null = null;
+  /**
+   * 本地改动序号与已落盘序号。两者不等说明还有改动没写进磁盘，此时不能按
+   * 磁盘内容重载——磁盘还是旧快照，重载会冲掉刚 upsert 的 sessionId/threadId，
+   * 紧接着的 persist 再把旧快照写回去（实测：连续两轮评论共用文档会话时，
+   * 第二轮刚写入的 Codex thread 会被第三轮的 lookup 冲掉）。
+   */
+  private mutationSeq = 0;
+  private persistedSeq = 0;
 
   constructor(path = `${paths.sessionsFile}.catalog.json`) {
     this.path = path;
@@ -123,6 +131,8 @@ export class SessionCatalog {
    * 会把「新指纹」配「旧内容」记下来，下次就漏了）。
    */
   reloadIfChanged(): boolean {
+    // 有未落盘的本地改动：磁盘快照是旧的，重载会把它当成「外部更新」覆盖内存。
+    if (this.mutationSeq !== this.persistedSeq) return false;
     let bytes: Buffer;
     try {
       bytes = readFileSync(this.path);
@@ -186,6 +196,7 @@ export class SessionCatalog {
       ...(input.lastSummary ? { lastSummary: input.lastSummary } : {}),
     };
     this.data.set(key, entry);
+    this.mutationSeq += 1;
     this.schedulePersist();
     return { ...entry };
   }
@@ -199,6 +210,7 @@ export class SessionCatalog {
       status: 'archived',
       updatedAt: input.now ?? Date.now(),
     });
+    this.mutationSeq += 1;
     this.schedulePersist();
     return true;
   }
@@ -234,6 +246,7 @@ export class SessionCatalog {
     for (const entry of all.slice(maxEntriesPerProfile)) {
       this.data.delete(entry.key);
     }
+    this.mutationSeq += 1;
     this.schedulePersist();
   }
 
@@ -244,6 +257,7 @@ export class SessionCatalog {
   async replaceForTest(entries: SessionCatalogEntry[]): Promise<void> {
     await this.saving;
     this.data = new Map(entries.map((entry) => [entry.key, { ...entry }]));
+    this.mutationSeq += 1;
     await this.persist();
   }
 
@@ -290,6 +304,8 @@ export class SessionCatalog {
   }
 
   private async persist(): Promise<void> {
+    // 记下本次写入覆盖的改动序号；写成功后内存才算与磁盘同步。
+    const writtenSeq = this.mutationSeq;
     await mkdir(dirname(this.path), { recursive: true });
     // 目标文件不存在时 proper-lockfile 无法加锁；先落一个合法的空数组，
     // 万一进程崩在这里，下次 load 也不会因为格式坏而清空数据。
@@ -317,6 +333,7 @@ export class SessionCatalog {
       await writeFileAtomic(this.path, payload, { mode: 0o600 });
       // 写后盖指纹，精确等于自己写出去的字节——下次 reload 才不会把自己的写入当成外部改动
       this.lastHash = SessionCatalog.hashOf(payload);
+      this.persistedSeq = writtenSeq;
     } finally {
       await release().catch(() => undefined);
     }

@@ -1,3 +1,4 @@
+import { writeFileSync } from 'node:fs';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -163,6 +164,38 @@ describe('agent-aware session catalog', () => {
     expect(catalog.entries().filter((item) => item.scopeId === 'chat-1')).toHaveLength(20);
     expect(catalog.entries()).toHaveLength(1000);
     await catalog.flush();
+  });
+
+  it('does not reload a stale disk snapshot over an upsert whose save is still pending', async () => {
+    // 连续两轮共用文档会话时，第二轮刚 upsert 的 threadId 还没落盘；第三轮的
+    // lookup 如果按磁盘旧快照重载，就会把它冲掉，紧接着的 persist 再把旧快照写回去。
+    const file = await path();
+    writeFileSync(file, '[]\n');
+    const catalog = new SessionCatalog(file);
+    await catalog.load();
+
+    catalog.upsertActive({
+      scopeId: 'chat-1',
+      agentId: 'codex',
+      cwdRealpath: '/repo',
+      policyFingerprint: 'fp-1',
+      threadId: 'thread-one',
+      now: 1000,
+    });
+    // 模拟磁盘上仍是另一个旧快照（内容不同即触发 hash 变化）。
+    writeFileSync(file, '[]');
+
+    expect(
+      catalog.activeFor({
+        scopeId: 'chat-1',
+        agentId: 'codex',
+        cwdRealpath: '/repo',
+        policyFingerprint: 'fp-1',
+      }),
+    ).toMatchObject({ threadId: 'thread-one' });
+
+    await catalog.flush();
+    expect(catalog.entries().some((item) => item.threadId === 'thread-one')).toBe(true);
   });
 });
 

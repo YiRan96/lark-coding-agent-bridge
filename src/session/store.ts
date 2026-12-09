@@ -57,6 +57,13 @@ export class SessionStore {
    * 也不用「自己写完 N 秒内跳过重载」那种时间窗——窗口期内外部的改动会被直接忽略。
    */
   private lastHash: string | null = null;
+  /**
+   * 本地改动序号 vs 已落盘序号。不等说明内存里还有没写进磁盘的改动，此时
+   * 不能按磁盘内容重载——磁盘还是旧快照，重载会冲掉刚写入的 sessionId，
+   * 紧接着的 persist 再把旧快照写回去（评论链路连续两轮共用文档会话可复现）。
+   */
+  private mutationSeq = 0;
+  private persistedSeq = 0;
 
   constructor(path: string = paths.sessionsFile) {
     this.path = path;
@@ -86,6 +93,8 @@ export class SessionStore {
    * 写盘完成后会把指纹设为自己写出的字节，所以不会出现「把自己的写入当成外部改动」。
    */
   reloadIfChanged(): void {
+    // 有未落盘的本地改动：磁盘快照是旧的，重载会把它当成「外部更新」覆盖内存。
+    if (this.mutationSeq !== this.persistedSeq) return;
     let bytes: Buffer;
     try {
       bytes = readFileSync(this.path);
@@ -134,6 +143,7 @@ export class SessionStore {
         ? { idleTimeoutMinutes: prev.idleTimeoutMinutes }
         : {}),
     };
+    this.mutationSeq += 1;
     this.schedulePersist();
   }
 
@@ -160,6 +170,7 @@ export class SessionStore {
     } else {
       delete this.data[chatId];
     }
+    this.mutationSeq += 1;
     this.schedulePersist();
   }
 
@@ -177,6 +188,7 @@ export class SessionStore {
       idleTimeoutMinutes: clamped,
       updatedAt: Date.now(),
     };
+    this.mutationSeq += 1;
     this.schedulePersist();
   }
 
@@ -187,6 +199,7 @@ export class SessionStore {
     if (!prev || prev.idleTimeoutMinutes === undefined) return false;
     const { idleTimeoutMinutes: _, ...rest } = prev;
     this.data[chatId] = { ...rest, updatedAt: Date.now() };
+    this.mutationSeq += 1;
     this.schedulePersist();
     return true;
   }
@@ -198,10 +211,12 @@ export class SessionStore {
   private schedulePersist(): void {
     this.saving = this.saving
       .then(async () => {
+        const writtenSeq = this.mutationSeq;
         const payload = `${JSON.stringify(this.data, null, 2)}\n`;
         await writeFileAtomic(this.path, payload, { mode: 0o600 });
         // 写后盖指纹，精确等于自己写出去的字节——下次 reload 才不会把自己的写入当成外部改动
         this.lastHash = SessionStore.hashOf(payload);
+        this.persistedSeq = writtenSeq;
       })
       .catch((err: unknown) => {
         log.fail('session', err, { step: 'persist' });

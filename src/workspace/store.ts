@@ -25,6 +25,13 @@ export class WorkspaceStore {
    * 也不用「自己写完 N 秒内跳过重载」那种时间窗——窗口期内外部的改动会被直接忽略。
    */
   private lastHash: string | null = null;
+  /**
+   * 本地改动序号 vs 已落盘序号。不等说明内存里有还没写进磁盘的改动，此时
+   * 不能按磁盘内容重载——磁盘还是旧快照，重载会冲掉刚设置的 cwd，紧接着
+   * 的 persist 再把旧快照写回去。
+   */
+  private mutationSeq = 0;
+  private persistedSeq = 0;
 
   constructor(path: string = paths.workspacesFile) {
     this.path = path;
@@ -50,6 +57,8 @@ export class WorkspaceStore {
    * 同步 IO：调用点是同步读方法，不能 await。写盘完成后指纹设为自己写出的字节。
    */
   reloadIfChanged(): void {
+    // 有未落盘的本地改动：磁盘快照是旧的，重载会把它当成「外部更新」覆盖内存。
+    if (this.mutationSeq !== this.persistedSeq) return;
     let bytes: Buffer;
     try {
       bytes = readFileSync(this.path);
@@ -86,12 +95,14 @@ export class WorkspaceStore {
 
   setCwd(chatId: string, cwd: string): void {
     this.data.chats[chatId] = { cwd };
+    this.mutationSeq += 1;
     this.schedulePersist();
   }
 
   removeCwd(chatId: string): boolean {
     if (!(chatId in this.data.chats)) return false;
     delete this.data.chats[chatId];
+    this.mutationSeq += 1;
     this.schedulePersist();
     return true;
   }
@@ -118,12 +129,14 @@ export class WorkspaceStore {
 
   saveNamed(name: string, cwd: string): void {
     this.data.named[name] = cwd;
+    this.mutationSeq += 1;
     this.schedulePersist();
   }
 
   removeNamed(name: string): boolean {
     if (!(name in this.data.named)) return false;
     delete this.data.named[name];
+    this.mutationSeq += 1;
     this.schedulePersist();
     return true;
   }
@@ -135,10 +148,12 @@ export class WorkspaceStore {
   private schedulePersist(): void {
     this.saving = this.saving
       .then(async () => {
+        const writtenSeq = this.mutationSeq;
         const payload = `${JSON.stringify(this.data, null, 2)}\n`;
         await writeFileAtomic(this.path, payload, { mode: 0o600 });
         // 写后盖指纹，精确等于自己写出去的字节——下次 reload 才不会把自己的写入当成外部改动
         this.lastHash = WorkspaceStore.hashOf(payload);
+        this.persistedSeq = writtenSeq;
       })
       .catch((err: unknown) => {
         log.fail('workspace', err, { step: 'persist' });
