@@ -9,6 +9,19 @@ vi.mock('node:child_process', async (importOriginal) => ({
   spawnSync: mocks.spawnSync,
 }));
 
+// launchd 目标形如 `gui/<uid>/<label>`。Windows 上 os.userInfo().uid 固定是 -1，
+// 会让 `gui/-1/...` 不匹配用例里的 `\d+`；这里固定一个 macOS 用户 uid。
+vi.mock('node:os', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('node:os')>()),
+  userInfo: () => ({
+    uid: 501,
+    gid: 20,
+    username: 'tester',
+    homedir: '/Users/tester',
+    shell: '/bin/zsh',
+  }),
+}));
+
 const { getServiceAdapter } = await import('../../../src/daemon/service-adapter');
 const { launchAgentLabel } = await import('../../../src/daemon/paths');
 

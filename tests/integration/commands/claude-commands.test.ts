@@ -254,14 +254,15 @@ describe('Claude slash command visible behavior', () => {
     expect(lastMarkdown(h.channel)).toContain('用法:`/timeout <1-120>`');
   });
 
-  it('handles /stop without sending a new reply', async () => {
+  it('acknowledges /stop with a receipt so the user knows it landed', async () => {
     const h = await createHarness();
     const activeRun = h.agent.run({ runId: 'run-active', prompt: 'running' }) as FakeAgentRun;
     h.activeRuns.register('chat-1', activeRun);
 
     await expect(h.run('/stop')).resolves.toBe(true);
 
-    expect(h.channel.sent).toEqual([]);
+    expect(h.channel.sent).toHaveLength(1);
+    expect(lastMarkdown(h.channel)).toContain('已停止当前任务');
     expect(activeRun.stopped).toBe(true);
   });
 

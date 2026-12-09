@@ -64,7 +64,12 @@ interface FakeLarkChannel {
   getChatMode(chatId: string): Promise<'group' | 'topic'>;
   getConnectionStatus(): { state: 'connected'; reconnectAttempts: number };
   send(chatId: string, content: unknown, options?: unknown): Promise<{ messageId: string }>;
-  stream(chatId: string, input: unknown, options?: unknown): Promise<void>;
+  stream(
+    chatId: string,
+    input: unknown,
+    options?: unknown,
+  ): Promise<void | { messageId: string }>;
+  recallMessage: ReturnType<typeof vi.fn>;
   addReaction(messageId: string, emojiType: string): Promise<string>;
   removeReaction(messageId: string, reactionId: string): Promise<void>;
 }
@@ -90,7 +95,9 @@ describe('markdown stream startup failures', () => {
     await waitFor(() => h.agent.runOptions.length === 1);
 
     await h.channel.handlers.message?.(message('om_second', 'second'));
-    await waitFor(() => h.agent.runOptions.length === 2);
+    // 流 producer 没启动时，队列要等流宽限期（STREAM_TERMINAL_GRACE_MS=3s）
+    // 过后才释放，再加上 600ms 防抖；这里留足余量，避免和宽限期踩线。
+    await waitFor(() => h.agent.runOptions.length === 2, 8000);
 
     expect(h.channel.rawClient.im.v1.messageReaction.delete).toHaveBeenCalledWith(
       expect.objectContaining({
@@ -99,7 +106,7 @@ describe('markdown stream startup failures', () => {
     );
     expect(lastMarkdown(h.channel)).toContain('agent 失败');
     expect(lastMarkdown(h.channel)).toContain('codex exited with code 1');
-  });
+  }, 15_000);
 
   it('does not wait for the working reaction before draining a failed agent run', async () => {
     const reaction = deferred<{ data: { reaction_id: string } }>();
@@ -112,13 +119,14 @@ describe('markdown stream startup failures', () => {
     await waitFor(() => h.agent.runOptions.length === 1);
 
     await h.channel.handlers.message?.(message('om_second', 'second'));
-    await waitFor(() => h.agent.runOptions.length === 2, 1000);
+    // 同前：队列在流宽限期（3s）过后才释放，宽限不依赖 reaction 是否返回。
+    await waitFor(() => h.agent.runOptions.length === 2, 8000);
 
     expect(lastMarkdown(h.channel)).toContain('agent 失败');
 
     reaction.resolve({ data: { reaction_id: 'reaction_1' } });
     await waitFor(() => h.channel.rawClient.im.v1.messageReaction.delete.mock.calls.length > 0);
-  });
+  }, 15_000);
 
   it('logs stream failures that arrive after terminal grace expires', async () => {
     const streamFailure = deferred<void>();
@@ -203,11 +211,9 @@ describe('markdown stream startup failures', () => {
     expect(h.channel.sent[0]?.options).toMatchObject({ replyTo: 'om_final' });
   });
 
-  it('opens no progress stream for a final-only round', async () => {
-    // The regression this guards: Codex answering without any commentary. The
-    // SDK sends its streaming card as soon as `stream()` is called and finishes
-    // an empty one with "(no content)", so the user saw that placeholder for a
-    // few seconds, watched it get recalled, and only then got the answer.
+  it('recalls the early progress stream when a final-only round leaves it empty', async () => {
+    // 进程拉起就先建卡（用户 2-6 秒内能看到「收到了」），正文进 final_text 时
+    // 流本身没有内容；这条空卡必须在结束时撤回，否则会话里会留一条空壳。
     const streamCalls: unknown[] = [];
     const h = await createHarness({
       events: [
@@ -216,16 +222,17 @@ describe('markdown stream startup failures', () => {
       ],
       stream: async (_chatId, input) => {
         streamCalls.push(input);
+        return { messageId: 'om_progress_empty' } as never;
       },
     });
     await startTestBridge(h);
 
     await h.channel.handlers.message?.(message('om_final_only', 'run'));
     await waitFor(() => h.channel.sent.length === 1);
-    // give a stray stream / recall a chance to fire before asserting
-    await new Promise((resolve) => setTimeout(resolve, 80));
+    await waitFor(() => h.channel.recallMessage.mock.calls.length > 0);
 
-    expect(streamCalls).toHaveLength(0);
+    expect(streamCalls).toHaveLength(1);
+    expect(h.channel.recallMessage).toHaveBeenCalledWith('om_progress_empty');
     expect(h.channel.sent).toHaveLength(1);
     expect(lastMarkdown(h.channel)).toContain('FINAL_ONLY_SENTINEL');
   });
@@ -589,6 +596,7 @@ function createFakeLarkChannel(harnessOptions: {
         path: { message_id: messageId, reaction_id: reactionId },
       });
     },
+    recallMessage: vi.fn(async () => {}),
   };
   return channel;
 }
