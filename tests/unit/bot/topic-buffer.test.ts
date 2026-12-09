@@ -5,6 +5,7 @@ import {
   limitContextChars,
   peekTopicBuffer,
   recordTopicBuffer,
+  sweepTopicBuffer,
 } from '../../../src/bot/quote';
 
 function msg(messageId: string, content: string, senderId = 'ou_alice'): NormalizedMessage {
@@ -66,6 +67,15 @@ describe('话题事件缓存的读取与消费', () => {
     expect(ids(scope)).toEqual(['om_1', 'om_2']);
 
     commitTopicBuffer(scope, ['om_1', 'om_2']);
+    expect(ids(scope)).toEqual([]);
+  });
+
+  it('长期没有新消息的话题缓存按 TTL 清理', () => {
+    const scope = 'oc_chat:omt_stale';
+    recordTopicBuffer(scope, msg('om_1', '旧消息'));
+
+    expect(ids(scope)).toEqual(['om_1']);
+    sweepTopicBuffer(Date.now() + 7 * 60 * 60_000);
     expect(ids(scope)).toEqual([]);
   });
 

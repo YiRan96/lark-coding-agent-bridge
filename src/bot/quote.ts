@@ -203,24 +203,49 @@ async function listRecentChatItems(
     excludeIds?: Set<string>;
     anchorMs?: number;
     pageSize?: number;
+    /** 原始条目的翻页上限，防止没有时间窗时一直翻。 */
+    maxItems?: number;
   },
 ): Promise<ApiMessageItem[]> {
-  let items: ApiMessageItem[] = [];
+  const cutoff = opts.windowMs
+    ? (opts.anchorMs && Number.isFinite(opts.anchorMs) ? opts.anchorMs : Date.now()) -
+      opts.windowMs
+    : 0;
+  const pageSize = Math.min(opts.pageSize ?? 50, 50);
+  const maxItems = opts.maxItems ?? 200;
+  const items: ApiMessageItem[] = [];
+  let pageToken: string | undefined;
   try {
-    const res = await channel.rawClient.im.v1.message.list({
-      params: {
-        container_id_type: 'chat',
-        container_id: chatId,
-        sort_type: 'ByCreateTimeDesc',
-        page_size: opts.pageSize ?? 50,
-        // 以触发消息为右边界：消息排队或隔很久才处理时，「现在」不是锚点。
-        ...(opts.endMs && Number.isFinite(opts.endMs)
-          ? { end_time: String(Math.floor(opts.endMs / 1000)) }
-          : {}),
-      },
-    });
-    const data = (res as { data?: { items?: ApiMessageItem[]; messages?: ApiMessageItem[] } }).data;
-    items = data?.items ?? data?.messages ?? [];
+    do {
+      const res = await channel.rawClient.im.v1.message.list({
+        params: {
+          container_id_type: 'chat',
+          container_id: chatId,
+          sort_type: 'ByCreateTimeDesc',
+          page_size: pageSize,
+          ...(opts.endMs && Number.isFinite(opts.endMs)
+            ? { end_time: String(Math.floor(opts.endMs / 1000)) }
+            : {}),
+          ...(pageToken ? { page_token: pageToken } : {}),
+        },
+      });
+      const data = (res as {
+        data?: {
+          items?: ApiMessageItem[];
+          messages?: ApiMessageItem[];
+          has_more?: boolean;
+          page_token?: string;
+        };
+      }).data;
+      items.push(...(data?.items ?? data?.messages ?? []));
+      pageToken = data?.has_more ? data.page_token : undefined;
+      // 按时间倒序翻页，最早一条已越过窗口就停；没时间窗时按条数封顶。
+      const oldest = items.reduce((min, item) => {
+        const created = Number(item.create_time);
+        return Number.isFinite(created) ? Math.min(min, created) : min;
+      }, Number.POSITIVE_INFINITY);
+      if (cutoff && Number.isFinite(oldest) && oldest < cutoff) break;
+    } while (pageToken && items.length < maxItems);
   } catch (err) {
     log.warn('topic', 'group-context-fetch-failed', {
       chatId,
@@ -237,17 +262,15 @@ async function listRecentChatItems(
     if (replies && replies.length > 0) flat.push(...replies);
   }
 
-  const cutoff = opts.windowMs
-    ? (opts.anchorMs && Number.isFinite(opts.anchorMs) ? opts.anchorMs : Date.now()) -
-      opts.windowMs
-    : 0;
   const exclude = opts.excludeIds ?? new Set<string>();
+  const endMs = opts.endMs && Number.isFinite(opts.endMs) ? opts.endMs : 0;
   return flat
     .filter((m) => {
       if (!m.message_id || exclude.has(m.message_id)) return false;
       if ((m as { deleted?: boolean }).deleted) return false;
-      if (!cutoff) return true;
       const created = Number(m.create_time);
+      if (endMs && Number.isFinite(created) && created > endMs) return false;
+      if (!cutoff) return true;
       return Number.isFinite(created) && created >= cutoff;
     })
     .sort((a, b) => Number(a.create_time) - Number(b.create_time));
@@ -285,7 +308,8 @@ export async function fetchGroupContext(
     anchorMs: opts.anchorMs,
     endMs: opts.anchorMs,
     excludeIds: opts.excludeIds,
-    pageSize: 100,
+    pageSize: 50,
+    maxItems: 300,
   });
 
   // 时间线已按 create_time 升序、顶层消息与线程回复平铺。以发起人发言为锚
@@ -345,6 +369,7 @@ export async function fetchChatContext(
     await listRecentChatItems(channel, chatId, {
       endMs: opts.anchorMs,
       ...(opts.excludeIds ? { excludeIds: opts.excludeIds } : {}),
+      maxItems: Math.max(opts.maxMessages * 4, 50),
     })
   )
     .filter((m) => !opts.excludeSenderId || m.sender?.id !== opts.excludeSenderId)
@@ -468,22 +493,51 @@ export function renderQuotedBlock(quotes: QuotedContext[]): string {
  * 纯内存不落盘：bridge 重启后缓存为空，调用方回落到 fetchTopicContext 的 API 拉取。
  */
 const TOPIC_BUFFER_MAX = 100;
+/** 缓存桶数量上限：超过时按最后活跃时间淘汰最旧的桶。 */
+const TOPIC_BUFFER_MAX_SCOPES = 200;
+/** 话题超过这个时间没有新消息就不再保留历史（内容仍可由 API 回拉）。 */
+const TOPIC_BUFFER_TTL_MS = 6 * 60 * 60_000;
 const TOPIC_CONTEXT_MAX = 40;
 /** 注入话题上下文的字符预算。条数之外再设一道字数上限，避免几条长消息把 prompt 撑爆。 */
 const TOPIC_CONTEXT_MAX_CHARS = 12_000;
 
-const topicBufferByScope = new Map<string, QuotedContext[]>();
+interface TopicBufferBucket {
+  items: QuotedContext[];
+  updatedAt: number;
+}
+
+const topicBufferByScope = new Map<string, TopicBufferBucket>();
+
+/**
+ * 清掉长期没有新消息的话题桶，并把桶总数收敛到上限。
+ * 话题只增不减时（长跑进程里一个群几十个没人 @ 的线程），缓存会一直涨。
+ */
+export function sweepTopicBuffer(now = Date.now()): void {
+  for (const [scope, bucket] of topicBufferByScope) {
+    if (now - bucket.updatedAt > TOPIC_BUFFER_TTL_MS) topicBufferByScope.delete(scope);
+  }
+  if (topicBufferByScope.size <= TOPIC_BUFFER_MAX_SCOPES) return;
+  const oldest = [...topicBufferByScope.entries()].sort(
+    (a, b) => a[1].updatedAt - b[1].updatedAt,
+  );
+  const excess = topicBufferByScope.size - TOPIC_BUFFER_MAX_SCOPES;
+  for (const [scope] of oldest.slice(0, excess)) topicBufferByScope.delete(scope);
+}
 
 export function recordTopicBuffer(scope: string, msg: NormalizedMessage, botOpenId?: string): void {
   if (botOpenId && msg.senderId === botOpenId) return;
   if (!msg.content || !msg.content.trim()) return;
-  let list = topicBufferByScope.get(scope);
-  if (!list) {
-    list = [];
-    topicBufferByScope.set(scope, list);
+  const now = Date.now();
+  sweepTopicBuffer(now);
+  let bucket = topicBufferByScope.get(scope);
+  if (!bucket) {
+    bucket = { items: [], updatedAt: now };
+    topicBufferByScope.set(scope, bucket);
+  } else {
+    bucket.updatedAt = now;
   }
-  if (list.some((item) => item.messageId === msg.messageId)) return;
-  list.push({
+  if (bucket.items.some((item) => item.messageId === msg.messageId)) return;
+  bucket.items.push({
     messageId: msg.messageId,
     senderId: msg.senderId,
     ...(msg.senderName ? { senderName: msg.senderName } : {}),
@@ -494,7 +548,9 @@ export function recordTopicBuffer(scope: string, msg: NormalizedMessage, botOpen
     rawContentType: msg.rawContentType,
     content: msg.content,
   });
-  if (list.length > TOPIC_BUFFER_MAX) list.splice(0, list.length - TOPIC_BUFFER_MAX);
+  if (bucket.items.length > TOPIC_BUFFER_MAX) {
+    bucket.items.splice(0, bucket.items.length - TOPIC_BUFFER_MAX);
+  }
 }
 
 /**
@@ -505,10 +561,10 @@ export function recordTopicBuffer(scope: string, msg: NormalizedMessage, botOpen
  * 或重启就会永久丢掉话题前因，而 agent 那时根本没见过这段内容。
  */
 export function peekTopicBuffer(scope: string, excludeIds: Set<string>): QuotedContext[] {
-  const list = topicBufferByScope.get(scope);
-  if (!list || list.length === 0) return [];
+  const bucket = topicBufferByScope.get(scope);
+  if (!bucket || bucket.items.length === 0) return [];
   return limitContextChars(
-    list.filter((item) => !excludeIds.has(item.messageId)).slice(-TOPIC_CONTEXT_MAX),
+    bucket.items.filter((item) => !excludeIds.has(item.messageId)).slice(-TOPIC_CONTEXT_MAX),
   );
 }
 
@@ -518,12 +574,11 @@ export function peekTopicBuffer(scope: string, excludeIds: Set<string>): QuotedC
  * 一起清掉。全部消费完就释放整个 scope 的桶。
  */
 export function commitTopicBuffer(scope: string, consumedIds: string[]): void {
-  const list = topicBufferByScope.get(scope);
-  if (!list || list.length === 0 || consumedIds.length === 0) return;
+  const bucket = topicBufferByScope.get(scope);
+  if (!bucket || bucket.items.length === 0 || consumedIds.length === 0) return;
   const consumed = new Set(consumedIds);
-  const rest = list.filter((item) => !consumed.has(item.messageId));
-  if (rest.length === 0) topicBufferByScope.delete(scope);
-  else topicBufferByScope.set(scope, rest);
+  bucket.items = bucket.items.filter((item) => !consumed.has(item.messageId));
+  if (bucket.items.length === 0) topicBufferByScope.delete(scope);
 }
 
 /** 仅供测试 teardown 清理模块级缓存，避免用例间 scope 复用导致上下文串味。 */
