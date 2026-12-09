@@ -29,7 +29,7 @@ import { readUiSidecar, removeUiSidecar, writeUiSidecar } from '../../ui/sidecar
 import type { UiServerHandle } from '../../ui/types';
 import { Supervisor } from '../../runtime/supervisor';
 import { acquireHostLock } from '../../runtime/host-lock';
-import { startLocalControlListener } from '../../runtime/local-control';
+import { startIdleExitMonitor, startLocalControlListener } from '../../runtime/local-control';
 import { preFlightChecks } from '../preflight';
 import { promptAndStopActiveBridgeMigrationConflict } from './migrate';
 import { stopProcessEntry, type StopProcessEntryResult } from './ps';
@@ -246,10 +246,12 @@ function parkWithShutdown(
 ): Promise<void> {
   let shuttingDown = false;
   let stopControl: (() => void) | undefined;
+  let stopIdleExit: (() => void) | undefined;
   const shutdown = async (sig: string): Promise<void> => {
     if (shuttingDown) return;
     shuttingDown = true;
     stopControl?.();
+    stopIdleExit?.();
     console.log(`\n收到 ${sig}，正在关闭...`);
     if (uiServer) {
       await uiServer.close().catch(() => {});
@@ -277,9 +279,11 @@ function parkWithShutdown(
     cleanupTmpFiles(appPaths.userRegistryFile);
   });
 
-  // 上次拒绝重启留下的忙标记不能带进新进程，否则下一次脚本会误判
+  // 上次拒绝重启留下的忙标记、上次排期重启留下的确认标记都不能带进新进程，
+  // 否则脚本会把旧状态当成这一轮的响应。
   try {
     rmSync(join(appPaths.profileDir, 'control.busy'), { force: true });
+    rmSync(join(appPaths.profileDir, 'control.ack'), { force: true });
   } catch {
     /* 清不掉也不影响启动，脚本会因进程已退出而继续 */
   }
@@ -305,6 +309,29 @@ function parkWithShutdown(
         }
         await shutdown('CONTROL');
       })();
+    },
+    exitWhenIdle: () => {
+      if (stopIdleExit) return;
+      // 确认标记：外部脚本据此区分「新版本已接受排期」和「旧版本把这个指令忽略了」。
+      try {
+        writeFileSync(
+          join(appPaths.profileDir, 'control.ack'),
+          JSON.stringify({ command: 'exit_when_idle', at: new Date().toISOString() }),
+          'utf8',
+        );
+      } catch {
+        /* ack 只用于脚本判断，写失败不影响退出流程 */
+      }
+      log.info('control', 'exit-when-idle-wait', {
+        active: supervisor.activeRunCount(),
+      });
+      stopIdleExit = startIdleExitMonitor({
+        isIdle: () => supervisor.activeRunCount() === 0,
+        onIdle: () => {
+          log.info('control', 'exit-when-idle');
+          void shutdown('CONTROL-IDLE');
+        },
+      });
     },
     reconnect: () => {
       void supervisor.restartProfile(appPaths.profile).catch((err) => {
