@@ -101,8 +101,8 @@ export class CallbackAuth {
    * 只校验格式、签名与有效期，返回 token 里的 payload；不校验点击上下文，
    * 也不消费 nonce。
    *
-   * 用于卡片消息本身还原不出会话 scope 时（群顶层任务按人隔离后挂在
-   * `chatId:user:<openId>` 下，消息只能还原到 `chatId`）：先用签过名的
+   * 用于卡片消息本身还原不出会话 scope 时（群顶层任务 fork 到话题后挂在
+   * `chatId:threadId` 下，消息只能还原到 `chatId`）：先用签过名的
    * scope 定位活跃 run，真正的授权仍由 `verify` 完成。
    */
   decodeVerified(token: string): CallbackPayload | undefined {

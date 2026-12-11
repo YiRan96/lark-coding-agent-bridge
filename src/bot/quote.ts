@@ -7,6 +7,7 @@ import type {
 import { normalize } from '@larksuite/channel';
 import { log } from '../core/logger';
 import { expandInteractiveCard } from './interactive-card';
+import { HARD_TASK_RE } from './topic-rules';
 
 export interface QuotedContext {
   messageId: string;
@@ -605,4 +606,99 @@ export function limitContextChars(
     used += len;
   }
   return kept.reverse();
+}
+
+/**
+ * 超长内容保留头尾：开头通常是结论/背景，结尾是问题或最新进展。中间省略，
+ * 而不是直接砍掉尾巴——直接截断会丢掉用户真正在问的那句。
+ */
+export function clipQuotedContent(content: string, maxChars: number): string {
+  if (content.length <= maxChars) return content;
+  const head = Math.floor(maxChars * 0.6);
+  const tail = maxChars - head;
+  const omitted = content.length - maxChars;
+  return `${content.slice(0, head)}\n…（中间省略 ${omitted} 字）…\n${content.slice(-tail)}`;
+}
+
+export interface QuotedContextFitOptions {
+  /** 单条引用最多注入的字符数。 */
+  messageMaxChars?: number;
+  /** 一轮里所有引用的总字符预算。 */
+  totalMaxChars?: number;
+}
+
+/**
+ * 引用消息注入前的预算控制。merge_forward 的子树可以到几万字，长文粘贴同理；
+ * 原样注入会让引用盖过本轮真正说的话。超出总预算的后续引用直接省略。
+ */
+export function fitQuotedContexts(
+  quotes: QuotedContext[],
+  opts: QuotedContextFitOptions = {},
+): QuotedContext[] {
+  const messageMaxChars = opts.messageMaxChars ?? 4_000;
+  const totalMaxChars = opts.totalMaxChars ?? 12_000;
+  const out: QuotedContext[] = [];
+  let used = 0;
+  for (const q of quotes) {
+    const remaining = totalMaxChars - used;
+    if (remaining <= 0) break;
+    // 整条放不进剩余预算时直接停：截一半的引用比没有更费解。第一条例外——
+    // 它是本轮唯一的指向，按总预算截断保留头尾。
+    if (out.length > 0 && q.content.length > remaining) break;
+    const content = clipQuotedContent(q.content, Math.min(messageMaxChars, remaining));
+    out.push({ ...q, content });
+    used += content.length;
+  }
+  return out;
+}
+
+export interface TopicContextFitOptions {
+  /** 总是保留的最近消息条数（全文，按单条上限截断）。 */
+  recent?: number;
+  /** 额外保留的锚点消息条数（带单号/链接/路径/代码块的旧消息）。 */
+  extraAnchors?: number;
+  recentMaxChars?: number;
+  anchorMaxChars?: number;
+}
+
+/**
+ * 首轮话题上下文注入前做一次「锚点优先」裁剪。
+ *
+ * 原始取法只有条数与总字符两道限制，按时间截断会把话题早期的关键需求挤掉，
+ * 而大量寒暄和「收到」又同样占预算。这里改成：
+ *   - 最近 N 条一定保留（当前讨论的直接前因）；
+ *   - 更早的消息里，带单号、链接、本地路径、代码块的保留（任务锚点）；
+ *   - 其余丢弃，单条再按字符上限截断。
+ * 输出保持原时间顺序，调用方仍可安全地按 messageId 消费缓存。
+ */
+export function fitTopicContext(
+  items: QuotedContext[],
+  opts: TopicContextFitOptions = {},
+): QuotedContext[] {
+  if (items.length === 0) return items;
+  const recent = opts.recent ?? 12;
+  const extraAnchors = opts.extraAnchors ?? 8;
+  const recentMaxChars = opts.recentMaxChars ?? 600;
+  const anchorMaxChars = opts.anchorMaxChars ?? 800;
+
+  const anchorIdx = new Set<number>();
+  let anchors = 0;
+  for (let i = items.length - 1; i >= 0 && anchors < extraAnchors; i -= 1) {
+    if (!HARD_TASK_RE.test(items[i]!.content)) continue;
+    anchorIdx.add(i);
+    anchors += 1;
+  }
+
+  const out: QuotedContext[] = [];
+  for (let i = 0; i < items.length; i += 1) {
+    const item = items[i]!;
+    const isRecent = items.length - i <= recent;
+    const isAnchor = anchorIdx.has(i);
+    if (!isRecent && !isAnchor) continue;
+    out.push({
+      ...item,
+      content: clipQuotedContent(item.content, isAnchor ? anchorMaxChars : recentMaxChars),
+    });
+  }
+  return out;
 }

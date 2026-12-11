@@ -119,11 +119,20 @@ export async function handleCardAction(deps: CardDispatchDeps): Promise<void> {
       return;
     }
 
+    // 旧卡片的终止：这一轮已经结束（卡片是上一轮留下的），拿不到活跃 run
+    // 时 token 校验必然失败，表现为「点了没反应」。本人点自己的旧卡时放行，
+    // 由 handleStop 把这张卡原地置为已中断；非本人已在上面拦掉。
+    const staleSelfStop =
+      cmd === 'stop' &&
+      payload.by === operatorId &&
+      !deps.activeRuns.get(scope);
+
     if (
       isSignedBridgeCallback(payload) &&
       !verifyBridgeToken(deps, payload, scope, cmd, { allowOperatorOverride: stopByOthers })
     ) {
-      return;
+      if (!staleSelfStop) return;
+      log.info('cardAction', 'stop-stale-self', { scope });
     }
     log.info('cardAction', 'cmd', { cmd, scope });
 
@@ -239,7 +248,7 @@ function forwardToAgent(
 /**
  * 点击这次按钮真正对应的会话 scope。
  *
- * 群顶层任务按人隔离后挂在 `chatId:user:<openId>` 下，而卡片消息只能还原出
+ * 群顶层任务 fork 到话题后挂在 `chatId:threadId` 下，而卡片消息只能还原出
  * `chatId`，按它找活跃 run 必然落空——「终止」点了没反应就是这么来的。按钮里
  * 签过名的 token 带着发起时的 scope，用它补回真实 scope。只在当前 scope 找不到
  * 活跃 run 时启用，且要求 chatId 一致；授权仍由 verifyBridgeToken 完整校验。

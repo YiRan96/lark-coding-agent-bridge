@@ -1,8 +1,10 @@
 import { randomUUID } from 'node:crypto';
 import { spawn } from 'node:child_process';
+import { existsSync, writeFileSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { dirname, isAbsolute } from 'node:path';
+import { dirname, isAbsolute, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import type { LarkChannel, NormalizedMessage } from '@larksuite/channel';
 import { claudeCapability, codexCapability } from '../agent/capability';
 import { DEFAULT_MODEL, normalizeModelSelection, supportedModels } from '../agent/models';
@@ -45,6 +47,7 @@ import type {
 } from '../config/profile-schema';
 import { effectiveLarkCliIdentity } from '../config/profile-schema';
 import { resolveAppPaths } from '../config/app-paths';
+import { writeReloadNotice } from '../bot/reload-notice';
 import { accessToClaudePermissionMode } from '../config/permissions';
 import {
   canRunAdminCommand,
@@ -175,6 +178,7 @@ const handlers: Record<string, Handler> = {
   '/back': handleBack,
   '/ws': handleWs,
   '/resume': handleResume,
+  '/sessions': handleSessions,
   '/status': handleStatus,
   '/help': handleHelp,
   '/account': handleAccount,
@@ -185,6 +189,7 @@ const handlers: Record<string, Handler> = {
   '/exit': handleExit,
   '/doctor': handleDoctor,
   '/reconnect': handleReconnect,
+  '/reload': handleReload,
   '/doc': handleDoc,
   '/invite': handleInvite,
   '/remove': handleRemove,
@@ -205,6 +210,7 @@ const ADMIN_COMMANDS = new Set([
   '/ps',
   '/exit',
   '/reconnect',
+  '/reload',
   '/doctor',
   '/cd',
   '/back',
@@ -562,6 +568,67 @@ function listScopedWorkspaces(ctx: CommandContext): Record<string, string> {
     if (isLegacyWorkspaceAlias(key) && scoped[key] === undefined) scoped[key] = cwd;
   }
   return scoped;
+}
+
+/**
+ * 当前 scope 的会话记录列表。
+ *
+ * 会话目录按 `scope × agent × cwd` 保留多代记录：`/new` 把旧的归档，`/cd`
+ * 换目录后再换回来会命中旧 cwd 的 active 条目。此前这些信息只有 catalog
+ * 文件里看得到，用户没法知道“这个群在哪些目录下还有旧会话”。
+ */
+async function handleSessions(args: string, ctx: CommandContext): Promise<void> {
+  const sub = args.trim().toLowerCase();
+  if (!ctx.sessionCatalog) {
+    await reply(ctx, '会话目录不可用（当前运行未启用）。');
+    return;
+  }
+
+  if (sub === 'clean' || sub === 'prune') {
+    if (
+      ctx.msg.chatType !== 'p2p' &&
+      !canRunAdminCommand(ctx.controls.profileConfig, ctx.controls, ctx.msg.senderId).ok
+    ) {
+      await reply(ctx, '❌ 清理群会话记录仅管理员可用。');
+      return;
+    }
+    const removed = ctx.sessionCatalog.pruneArchived(ctx.scope);
+    await reply(
+      ctx,
+      removed > 0 ? `已清理 ${removed} 条归档会话记录。` : '没有可清理的归档记录。',
+    );
+    return;
+  }
+
+  const entries = ctx.sessionCatalog
+    .entries()
+    .filter((entry) => entry.scopeId === ctx.scope)
+    .sort((a, b) => b.updatedAt - a.updatedAt);
+
+  if (entries.length === 0) {
+    await reply(ctx, '本会话还没有可恢复的历史会话。首次运行后会在这里出现。');
+    return;
+  }
+
+  const currentKey = ctx.sessionCatalogIdentity
+    ? ctx.sessionCatalog.activeFor(ctx.sessionCatalogIdentity)?.key
+    : undefined;
+  const lines = entries.slice(0, 15).map((entry) => {
+    const marker = entry.key === currentKey ? '▶' : entry.status === 'active' ? '○' : '·';
+    const id = entry.sessionId ?? entry.threadId ?? '-';
+    return `${marker} ${entry.status === 'active' ? '活跃' : '已归档'} · ${entry.agentId} · ${formatRelTime(entry.updatedAt)} · \`${id.slice(0, 8)}\` · \`${entry.cwdRealpath}\``;
+  });
+
+  await reply(
+    ctx,
+    [
+      `**本会话的会话记录**（${entries.length} 条，按最近使用排序）`,
+      ...lines,
+      '',
+      '`▶` 当前使用 · `○` 活跃（切回该目录会自动续上）· `·` 已归档',
+      '`/sessions clean` 清理已归档记录',
+    ].join('\n'),
+  );
 }
 
 async function handleResume(args: string, ctx: CommandContext): Promise<void> {
@@ -1299,6 +1366,100 @@ async function handleReconnect(args: string, ctx: CommandContext): Promise<void>
   } finally {
     resumeNewRuns?.();
   }
+}
+
+const RELOAD_BUILD_TIMEOUT_MS = 5 * 60_000;
+const RELOAD_ACK_TIMEOUT_MS = 5_000;
+
+/**
+ * `/reload`：把源码重新构建进 dist，再排队做一次进程重启。
+ *
+ * 为什么不能用 `controls.restart()`：那是在进程内重连，dist 已经在内存里，
+ * 新代码不会被加载。只有让进程退出、由 watchdog/launchd 拉起，才会读到新产物。
+ *
+ * 只适用于从源码仓库跑的形态（dist 与 tools/build-safe.mjs 同源）。npm 安装
+ * 没有源码，直接说明并引导到 `/reconnect`。
+ */
+async function handleReload(args: string, ctx: CommandContext): Promise<void> {
+  log.info('command', 'reload', { profile: ctx.controls.profile });
+  const root = dirname(dirname(fileURLToPath(import.meta.url)));
+  const buildScript = join(root, 'tools', 'build-safe.mjs');
+  if (!existsSync(buildScript)) {
+    await reply(
+      ctx,
+      '当前 dist 没有对应的源码（找不到 `tools/build-safe.mjs`），`/reload` 不可用；' +
+        '改配置请用 `/reconnect`。',
+    );
+    return;
+  }
+
+  await reply(ctx, '⏳ 正在构建 dist…');
+  const built = await runReloadBuild(buildScript, root);
+  if (!built.ok) {
+    await reply(ctx, `❌ 构建失败，未重启：\n\`\`\`\n${built.tail}\n\`\`\``);
+    return;
+  }
+
+  const paths = resolveAppPaths({
+    rootDir: dirname(ctx.controls.configPath),
+    profile: ctx.controls.profile,
+  });
+  const requestFile = join(paths.profileDir, 'control.request');
+  const ackFile = join(paths.profileDir, 'control.ack');
+  // 重启落地回执：新进程连上后读到这条，在本会话回一句「已重启完成」。
+  try {
+    writeReloadNotice(paths.profileDir, {
+      chatId: ctx.msg.chatId,
+      ...(ctx.msg.threadId ? { threadId: ctx.msg.threadId } : {}),
+      messageId: ctx.msg.messageId,
+    });
+  } catch (err) {
+    log.warn('reload', 'notice-write-failed', { err: String(err) });
+  }
+  try {
+    writeFileSync(requestFile, 'exit_when_idle', 'utf8');
+  } catch (err) {
+    await reply(ctx, `❌ 构建完成，但重启请求写不进去：${(err as Error).message}`);
+    return;
+  }
+
+  // 等一秒级的轮询回写 ack：拿到才算「进程已接受排期」，拿不到说明这个进程
+  // 不认 exit_when_idle（老版本），如实告诉用户而不是假装已重启。
+  const deadline = Date.now() + RELOAD_ACK_TIMEOUT_MS;
+  while (Date.now() < deadline && !existsSync(ackFile)) {
+    await new Promise((resolve) => setTimeout(resolve, 500));
+  }
+  if (!existsSync(ackFile)) {
+    await reply(ctx, '⚠️ 已构建，但进程没有确认重启（当前版本不认 exit_when_idle）；请用重启脚本拉起。');
+    return;
+  }
+  await reply(ctx, '✓ 已构建，本轮结束后自动重启；新进程连上后我会在这里回一条「已重启完成」。');
+}
+
+function runReloadBuild(
+  script: string,
+  cwd: string,
+): Promise<{ ok: boolean; tail: string }> {
+  return new Promise((resolve) => {
+    const child = spawn(process.execPath, [script], { cwd, stdio: ['ignore', 'pipe', 'pipe'] });
+    let output = '';
+    const append = (chunk: Buffer): void => {
+      output += chunk.toString();
+      if (output.length > 20_000) output = output.slice(-10_000);
+    };
+    child.stdout?.on('data', append);
+    child.stderr?.on('data', append);
+    const timer = setTimeout(() => child.kill('SIGKILL'), RELOAD_BUILD_TIMEOUT_MS);
+    child.on('error', (err) => {
+      clearTimeout(timer);
+      resolve({ ok: false, tail: err.message });
+    });
+    child.on('close', (code) => {
+      clearTimeout(timer);
+      const lines = output.trim().split(/\r?\n/);
+      resolve({ ok: code === 0, tail: lines.slice(-15).join('\n') });
+    });
+  });
 }
 
 const DOCTOR_ECHO_PROMPT =

@@ -327,6 +327,17 @@ describe('Claude slash command visible behavior', () => {
     expect(lastMarkdown(h.channel)).toBe('⏳ 正在停止当前运行并重连…');
     expect(h.controls.restart).toHaveBeenCalledTimes(1);
   });
+
+  it('refuses /reload when the running dist has no source tree beside it', async () => {
+    // 用例跑在源码目录下，构建脚本不在同源路径里，正好对应 npm 安装形态。
+    const h = await createHarness();
+
+    await expect(h.run('/reload')).resolves.toBe(true);
+
+    expect(lastMarkdown(h.channel)).toContain('tools/build-safe.mjs');
+    expect(lastMarkdown(h.channel)).toContain('不可用');
+    expect(h.controls.restart).not.toHaveBeenCalled();
+  });
 });
 
 async function createHarness(): Promise<Harness> {

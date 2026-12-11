@@ -37,6 +37,7 @@
     "build:web": "vite build web",
     "build": "pnpm build:web && tsup",
     "build:safe": "node tools/build-safe.mjs",
+    "dev:reload": "node tools/dev-reload.mjs",
     "typecheck": "tsc --noEmit",
     "pretest": "pnpm build:web",
     "test": "vitest run",

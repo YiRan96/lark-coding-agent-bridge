@@ -257,6 +257,37 @@ describe('agent-aware resume commands', () => {
     expect(status).not.toContain('未建立');
   });
 
+  it('lists catalog sessions for the scope and prunes archived entries', async () => {
+    const h = await createHarness('claude');
+    h.catalog.upsertActive({ ...h.identity, sessionId: 'sess-current-1', now: 2000 });
+    h.catalog.upsertActive({
+      ...h.identity,
+      cwdRealpath: '/other-repo',
+      sessionId: 'sess-other-2',
+      now: 3000,
+    });
+    h.catalog.archiveActive({ ...h.identity, now: 4000 });
+
+    await expect(h.run('/sessions')).resolves.toBe(true);
+    const text = lastMarkdown(h.channel);
+    expect(text).toContain('sess-cur');
+    expect(text).toContain('sess-oth');
+    expect(text).toContain('/other-repo');
+    expect(text).toContain('已归档');
+
+    await expect(h.run('/sessions clean')).resolves.toBe(true);
+    expect(lastMarkdown(h.channel)).toContain('已清理 1 条');
+    expect(
+      h.catalog
+        .entries()
+        .filter((entry) => entry.scopeId === h.identity.scopeId && entry.status === 'archived'),
+    ).toHaveLength(0);
+    // 活跃条目不受清理影响。
+    expect(h.catalog.activeFor({ ...h.identity, cwdRealpath: '/other-repo' })).toMatchObject({
+      sessionId: 'sess-other-2',
+    });
+  });
+
   it('does not list local history from home when no workspace is bound', async () => {
     const h = await createHarness('claude', { bindWorkspace: false, defaultWorkspace: false });
 

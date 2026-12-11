@@ -60,6 +60,7 @@ import { canUseDm, canUseGroup, requireMentionForChat } from '../policy/access';
 import { loadProjectIndex } from '../project';
 import { decideProjectSwitch } from '../project/detect';
 import { memberOf } from './access';
+import { takeReloadNotice } from './reload-notice';
 import { isTaskTurn } from './topic-rules';
 import { scopeIdFor } from './scope';
 import { MeetingManager } from '../meeting/manager';
@@ -86,6 +87,8 @@ import {
   fetchGroupContext,
   fetchQuotedContext,
   fetchTopicContext,
+  fitQuotedContexts,
+  fitTopicContext,
   limitContextChars,
   peekTopicBuffer,
   recordTopicBuffer,
@@ -366,11 +369,15 @@ export interface StartChannelDeps {
 
 export async function startChannel(deps: StartChannelDeps): Promise<BridgeChannel> {
   const { cfg, agent, sessions, sessionCatalog, workspaces, controls } = deps;
-  const activeRuns = new ActiveRuns();
   // 正在跑的 run 落盘快照：进程被重启/杀掉后，下次启动据此提示用户哪一轮被中断。
   const inflight = deps.appPaths?.profileDir
     ? new InflightStore(join(deps.appPaths.profileDir, 'inflight.json'))
     : undefined;
+  // 用户主动打断的那一轮不用留快照：他自己喊过停，重启时再提示「上一轮被中断」
+  // 会被当成没停干净。进程关闭（shutdown/stopAll）不经过这里，快照照常保留。
+  const activeRuns = new ActiveRuns({
+    ...(inflight ? { onUserStop: (scope: string) => inflight.done(scope) } : {}),
+  });
   // ChatModeCache stays per-bridge-instance — invalidated on restart along
   // with everything else. Topic-mode chats only need one chat.get() call ever.
   const chatModeCache = new ChatModeCache();
@@ -519,7 +526,20 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
           firstMsg.chatType !== 'p2p' &&
           hasTask
         ) {
-          const forked = await forkTaskToTopic(channel, firstMsg);
+          // 话根发出去就改不了：项目切换判定必须早于 fork，命中时把公告并进
+          // 话根，run 阶段按新 cwd 判定为 same-project，不再另发一条。
+          const preSwitch = preflightTopicProjectSwitch({
+            controls,
+            workspaces,
+            scope,
+            batch,
+            senderId: firstMsg.senderId,
+          });
+          const forked = await forkTaskToTopic(
+            channel,
+            firstMsg,
+            preSwitch ? projectSwitchNotice(preSwitch.to.name) : undefined,
+          );
           if (forked) {
             effectiveBatch = batch.map((msg) => ({ ...msg, threadId: forked.threadId }));
             effectiveScope = `${firstMsg.chatId}:${forked.threadId}`;
@@ -541,6 +561,18 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
             // 任务改在话题 scope 跑，入队时按群 scope 落的那条快照要收掉，
             // 否则重启会把同一条消息再投递一次。
             inflight?.dropQueued(scope);
+            if (preSwitch) {
+              // 话题根已经告知用户切到哪个项目，cwd 同步落到话题 scope；run 阶段
+              // 的判定因此看到 same-project，不会再发第二条切换消息。
+              workspaces.setCwd(effectiveScope, preSwitch.to.path);
+              log.info('project', 'auto-switch', {
+                scope: effectiveScope,
+                project: preSwitch.to.name,
+                path: preSwitch.to.path,
+                matched: preSwitch.matchedWords,
+                via: 'topic-root',
+              });
+            }
             log.info('intake', 'task-forked-to-topic', {
               scope: effectiveScope,
               threadId: forked.threadId,
@@ -835,6 +867,10 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
     }
   }
 
+  // `/reload` 的落地回执：重启前留的通知，这个进程连上后回一条，用户不用猜
+  // 新版本有没有起来。
+  void announceReloadRestart(channel, deps.appPaths?.profileDir);
+
   // App-level keepalive: 15s probe + wake-up detection + HTTP reachability.
   // Defense-in-depth — the SDK's pingTimeout watchdog handles half-dead WS,
   // this catches anything that the SDK misses (silent state stuck, etc.).
@@ -965,23 +1001,79 @@ async function sendForwardFetchFailedHint(
   }
 }
 
+type TopicProjectSwitch = Extract<ReturnType<typeof decideProjectSwitch>, { switch: true }>;
+
+/** 切换公告：话根与独立消息共用同一句话，避免两种叫法。 */
+function projectSwitchNotice(projectName: string): string {
+  return `已自动切换到项目「${projectName}」，正在处理…`;
+}
+
+/**
+ * 群顶层任务 fork 话题前的项目预判。
+ *
+ * 话根一旦发出就改不了，所以切换判定必须早于 fork。这里只处理「能确定要切
+ * 且目标目录可用」的情形；无权限、歧义、目录不可用都返回 undefined，交回
+ * runAgentBatch 按原有路径处理——那里的判定还会带上引用消息与话题首条兜底。
+ */
+function preflightTopicProjectSwitch(input: {
+  controls: Controls;
+  workspaces: WorkspaceStore;
+  scope: string;
+  batch: NormalizedMessage[];
+  senderId: string;
+}): TopicProjectSwitch | undefined {
+  const fromOwner =
+    Boolean(input.controls.botOwnerId) && input.controls.botOwnerId === input.senderId;
+  const canSwitchProject = fromOwner || memberOf(input.senderId)?.access === 'edit';
+  if (!canSwitchProject) return undefined;
+
+  const index = loadProjectIndex(input.controls.profileConfig.projects);
+  const text = input.batch.map((msg) => String(msg.content ?? '')).join('\n');
+  const decision = decideProjectSwitch(index, input.workspaces.cwdFor(input.scope), text);
+  if (!decision.switch || !isUsableDirectory(decision.to.path)) return undefined;
+  return decision;
+}
+
+async function announceReloadRestart(
+  channel: LarkChannel,
+  profileDir: string | undefined,
+): Promise<void> {
+  if (!profileDir) return;
+  const notice = takeReloadNotice(profileDir);
+  if (!notice) return;
+  try {
+    await channel.send(
+      notice.chatId,
+      { text: `✓ bridge 已重启完成（pid ${process.pid}），/reload 的新版本已生效。` },
+      {
+        ...(notice.messageId ? { replyTo: notice.messageId } : {}),
+        ...(notice.threadId ? { replyInThread: true } : {}),
+      },
+    );
+    log.info('reload', 'restart-notice-sent', { chatId: notice.chatId });
+  } catch (err) {
+    log.warn('reload', 'restart-notice-failed', { err: String(err) });
+  }
+}
+
 /**
  * 把群顶层的任务 fork 到一个新话题，返回话题 id。
  *
  * 飞书的「话题」必须由一条 `replyInThread` 的消息产生，这条消息就是话题根。
- * 内容固定为「已收到，处理结果见下条消息」——它不承载结果，只负责把话题建出来，
- * 同时告诉用户真正的回复在下面。
+ * 它不承载结果，只负责把话题建出来，同时告诉用户真正的回复在下面。命中项目
+ * 自动切换时，调用方把切换公告并进同一句，省掉随后那条独立消息。
  *
  * 失败返回 undefined，调用方回退到群顶层会话（任务照常跑，只是不 fork）。
  */
 async function forkTaskToTopic(
   channel: LarkChannel,
   msg: NormalizedMessage,
+  rootText = '已收到，处理结果见下条消息',
 ): Promise<{ threadId: string; rootMessageId: string } | undefined> {
   try {
     const sent = await channel.send(
       msg.chatId,
-      { text: '已收到，处理结果见下条消息' },
+      { text: rootText },
       { replyTo: msg.messageId, replyInThread: true },
     );
     const [item] = await channel.fetchRawMessage(sent.messageId);
@@ -1133,7 +1225,7 @@ async function intakeMessage(deps: IntakeDeps): Promise<void> {
   // targeted or undirected chatter.
   // 话题内可见消息（含没 @ bot 的）先入内存缓存，供新 session 注入上下文。
   // 没 @ 的消息随后仍然直接 return，不触发 run——只是把它们留给下一次真正被叫到时用。
-  // 只录真正的话题会话（scopeThreadId 有值）；群顶层按人的消息不进来。
+  // 只录真正的话题会话（scopeThreadId 有值）；群顶层消息不进来。
   if (scopeThreadId) {
     recordTopicBuffer(scope, emsg, channel.botIdentity?.openId);
   }
@@ -1675,18 +1767,22 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
       ? [modelSwitchNote, restrictedRules].filter((item) => item.length > 0)
       : undefined;
 
+  // 注入前裁剪：最近消息 + 任务锚点，避免寒暄把话题早期的关键需求挤出预算。
+  // 原数组继续用于项目切换的「话题首条」兜底，只把裁剪结果送进 prompt。
+  const injectedTopicContext = fitTopicContext(topicContext);
   const prompt = buildPrompt(
     batch,
     attachments,
     quotes,
-    topicContext,
+    injectedTopicContext,
     channel.botIdentity,
     extraInstructions,
   );
   log.info('prompt', 'built', {
     promptChars: prompt.length,
     quotes: quotes.length,
-    topicContext: topicContext.length,
+    topicContext: injectedTopicContext.length,
+    topicContextDropped: topicContext.length - injectedTopicContext.length,
     ...(modelSwitched ? { modelSwitchedTo: modelSelection } : {}),
   });
 
@@ -1750,7 +1846,7 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
         try {
           await channel.send(
             chatId,
-            { markdown: `已自动切到项目「${decision.to.name}」` },
+            { markdown: projectSwitchNotice(decision.to.name) },
             sendOpts,
           );
         } catch (err) {
@@ -1889,7 +1985,13 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
   // 池满等场景都在 flow.ok 之前 return，不会走到这里。因此这一段话题历史确实
   // 已经随 prompt 进入 agent，可以按 ID 消费；留着只会在首轮失败重试时重复注入。
   if (bufferedTopicIds.length > 0) {
-    commitTopicBuffer(scope, bufferedTopicIds);
+    // 只消费真正注入了的缓存条目：被 fitTopicContext 裁掉的留在桶里，
+    // 下一轮若被追问还能重新注入。
+    const injected = new Set(injectedTopicContext.map((item) => item.messageId));
+    commitTopicBuffer(
+      scope,
+      bufferedTopicIds.filter((id) => injected.has(id)),
+    );
   }
   const handle = execution.handle;
   const eventStream = execution.subscribe();
@@ -2228,7 +2330,8 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
   } finally {
     activePolicyFingerprints.delete(scope);
     // 任务路线不在这里清：追问要接回同一个 session，由 12 小时 TTL 自然过期。
-    // 被 /stop、重连或进程关闭打断的 run 保留快照：下个进程要通知用户这一轮没跑完。
+    // 被进程关闭/崩溃打断的 run 保留快照：下个进程要通知用户这一轮没跑完；
+    // 用户主动打断（/stop、终止按钮）的快照在 ActiveRuns.interrupt 里已经清掉。
     // 用 string 比较：TS 的控制流收窄在这里只看到初始化值 'done'。
     if ((finalTerminal as string) !== 'interrupted') inflight?.done(scope);
     scheduleWorkingReactionCleanup(channel, lastMsg.messageId, reactionPromise, finalTerminal);
@@ -2913,6 +3016,9 @@ function buildPrompt(
 
   const senderType = senderTypeOf(first);
   const mentions = mergeMentions(batch);
+  // 引用内容动辄上万字（长文粘贴、merge_forward 展开）。给单条与整轮都设预算，
+  // 否则引用会把本轮正文挤成 prompt 里很小的一段。
+  const quotedMessages = fitQuotedContexts(quotes).map(toPromptQuote);
 
   return buildAgentPrompt({
     context: {
@@ -2933,7 +3039,7 @@ function buildPrompt(
         : BRIDGE_AGENT_INSTRUCTIONS,
     userInput: userPart,
     ...(topicContext.length > 0 ? { topicContext: topicContext.map(toPromptTopicMessage) } : {}),
-    quotedMessages: quotes.map(toPromptQuote),
+    ...(quotedMessages.length > 0 ? { quotedMessages } : {}),
     interactiveCards: batch.map(toPromptInteractiveCard).filter(isDefined),
     attachments: attachments.map(toPromptAttachment),
   });

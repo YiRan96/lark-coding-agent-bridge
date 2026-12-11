@@ -5,11 +5,23 @@ export interface RunHandle {
   interrupted: boolean;
 }
 
+export interface ActiveRunsOptions {
+  /**
+   * 用户主动打断（`/stop`、卡片终止、切目录等命令）时回调。
+   *
+   * 中断快照只用于「下次启动提示上一轮没跑完」。用户自己喊停的那一轮不需要
+   * 这种提示，否则进程重启会把它当成意外中断再播一遍。
+   */
+  onUserStop?: (scope: string) => void;
+}
+
 export class ActiveRuns {
   private readonly handles = new Map<string, RunHandle>();
   private readonly reservations = new Set<string>();
   private pauseDepth = 0;
   private pauseReason: string | undefined;
+
+  constructor(private readonly options: ActiveRunsOptions = {}) {}
 
   reserve(chatId: string): (() => void) | undefined {
     if (this.handles.has(chatId) || this.reservations.has(chatId)) return undefined;
@@ -83,6 +95,7 @@ export class ActiveRuns {
     void h.run.stop().catch(() => {
       /* stop errors are non-fatal */
     });
+    this.options.onUserStop?.(chatId);
     return true;
   }
 

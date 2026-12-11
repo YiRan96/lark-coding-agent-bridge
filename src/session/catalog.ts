@@ -250,6 +250,28 @@ export class SessionCatalog {
     this.schedulePersist();
   }
 
+  /**
+   * 删除某个 scope 的归档条目，返回删除数量。
+   *
+   * `/new` 只会把旧会话归档，长期下来同一 scope 会积累多条（每个 cwd / agent
+   * 各一条）。`/sessions clean` 让用户显式清掉这些不再需要的记录；活跃条目
+   * 不动，避免误删正在续用的会话。
+   */
+  pruneArchived(scopeId: string): number {
+    let removed = 0;
+    for (const [key, entry] of this.data) {
+      if (entry.scopeId === scopeId && entry.status === 'archived') {
+        this.data.delete(key);
+        removed += 1;
+      }
+    }
+    if (removed > 0) {
+      this.mutationSeq += 1;
+      this.schedulePersist();
+    }
+    return removed;
+  }
+
   async flush(): Promise<void> {
     await this.saving;
   }

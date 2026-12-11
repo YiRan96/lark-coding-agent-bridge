@@ -1,5 +1,5 @@
 import type { NormalizedMessage } from '@larksuite/channel';
-import { realpath, writeFile } from 'node:fs/promises';
+import { mkdir, realpath, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createDefaultProfileConfig } from '../../../src/config/profile-schema.js';
@@ -926,6 +926,59 @@ describe('merge_forward fetch failure', () => {
     expect(h.agent.runOptions[1]?.sessionId).toBe('sess-topic');
   });
 
+  it('群顶层任务命中项目时，切换公告并入话题根，不再另发一条', async () => {
+    const tmp = await createTmpProfile('topic-switch-');
+    const projectDir = join(tmp.root, 'oppein-mall-admin');
+    await mkdir(projectDir, { recursive: true });
+    const mapFile = join(tmp.root, 'project-map.json');
+    const wordsFile = join(tmp.root, 'business-words.json');
+    await writeFile(mapFile, JSON.stringify([{ name: 'oppein-mall-admin', path: projectDir }]));
+    await writeFile(wordsFile, JSON.stringify({ 'oppein-mall-admin': ['材料库'] }));
+    cleanups.push(() => tmp.cleanup());
+
+    const h = await createHarness({
+      chatMode: 'group',
+      rawThreadIds: { om_sent_1: 'omt_forked' },
+      projects: { mapFile, wordsFile },
+    });
+    // 非本人也能切换：授权名单里的 edit 成员。名单按 LARK_CHANNEL_HOME 定位，
+    // 这里指向临时目录，避免读到本机真实的 access.json。
+    const prevHome = process.env.LARK_CHANNEL_HOME;
+    process.env.LARK_CHANNEL_HOME = tmp.root;
+    await writeFile(
+      join(tmp.root, 'access.json'),
+      JSON.stringify({ members: { ou_user: { name: 'User', access: 'edit' } } }),
+    );
+    cleanups.push(async () => {
+      if (prevHome === undefined) delete process.env.LARK_CHANNEL_HOME;
+      else process.env.LARK_CHANNEL_HOME = prevHome;
+    });
+
+    await startTestBridge(h);
+    await h.channel.handlers.message?.(
+      message({
+        messageId: 'om_task',
+        rootId: 'om_task',
+        parentId: 'om_task',
+        content: '材料库那个问题做了吗',
+      }),
+    );
+    await waitFor(() => h.agent.runOptions.length === 1);
+
+    // 话根已经把切换说清楚，run 阶段不能再发第二条切换消息，也不再发「已收到」占位。
+    const switches = h.channel.sent.filter((s) =>
+      JSON.stringify(s.content).includes('已自动切换到项目「oppein-mall-admin」，正在处理…'),
+    );
+    expect(switches).toHaveLength(1);
+    expect(switches[0]?.options).toMatchObject({ replyInThread: true });
+    expect(
+      h.channel.sent.filter((s) =>
+        JSON.stringify(s.content).includes('已收到，处理结果见下条消息'),
+      ),
+    ).toHaveLength(0);
+    expect(h.agent.runOptions[0]?.cwd).toContain('oppein-mall-admin');
+  });
+
   it('群顶层短问句不开话题，任务描述才 fork', async () => {
     const h = await createHarness({ chatMode: 'group' });
     await startTestBridge(h);
@@ -973,6 +1026,8 @@ async function createHarness(options: {
   agentEvents?: FakeAgentEvents;
   /** 首个 run 挂住，测试可在 run 进行中投递消息。 */
   holdFirstRun?: boolean;
+  /** 项目索引文件：配置后自动切换才可能命中项目。 */
+  projects?: { mapFile: string; wordsFile: string };
 } = {}):Promise<{
   tmp: TmpProfile;
   channel: FakeLarkChannel & { handlers: MessageHandlerMap };
@@ -1004,6 +1059,7 @@ async function createHarness(options: {
       ...baseProfileConfig.workspaces,
       default: workspace,
     },
+    ...(options.projects ? { projects: options.projects } : {}),
   };
   const sessions = new SessionStore(join(tmp.profile, 'sessions.json'));
   const workspaces = new WorkspaceStore(join(tmp.profile, 'workspaces.json'));

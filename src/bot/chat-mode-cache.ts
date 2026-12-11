@@ -16,8 +16,10 @@ export type ChatMode = 'p2p' | 'group' | 'topic';
  * message.
  *
  * On lookup failure (network / permission / unknown chatId) we **fall back
- * to 'group'** — that's the conservative default since it means "treat as
- * a normal chat, one session per sender, no thread split". Doesn't crash.
+ * to 'group'** — that's the conservative default: treat it as a regular
+ * group, where the whole chat shares one session (`scope = chatId`) and any
+ * thread reply still splits off into `chatId:threadId` by its own threadId.
+ * Doesn't crash.
  */
 export class ChatModeCache {
   private readonly cache = new Map<string, ChatMode>();
