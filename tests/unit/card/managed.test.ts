@@ -32,6 +32,35 @@ describe('managed card sending', () => {
     );
   });
 
+  it('falls back to a plain card message when the card entity cannot be created', async () => {
+    const channel = {
+      createCard: vi.fn(async () => {
+        throw new Error('cardkit.card.create returned no card_id');
+      }),
+      send: vi.fn(async () => ({ messageId: 'om_plain' })),
+      updateCardById: vi.fn(async () => {}),
+      updateCard: vi.fn(async () => {}),
+    };
+
+    const result = await sendManagedCard(
+      channel as never,
+      'oc_chat',
+      { body: 'card' },
+      { replyTo: 'om_parent' },
+    );
+
+    expect(result).toEqual({ messageId: 'om_plain', cardId: '' });
+    expect(channel.send).toHaveBeenCalledWith(
+      'oc_chat',
+      { card: { body: 'card' } },
+      { replyTo: 'om_parent' },
+    );
+
+    await updateManagedCard(channel as never, 'om_plain', { body: 'next' });
+    expect(channel.updateCard).toHaveBeenCalledWith('om_plain', { body: 'next' });
+    expect(channel.updateCardById).not.toHaveBeenCalled();
+  });
+
   it('updates card-id managed messages by card id', async () => {
     const channel = {
       createCard: vi.fn(async () => ({ cardId: 'card_normal' })),

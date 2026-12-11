@@ -23,10 +23,13 @@ function actions(buttons: ButtonSpec[]): object {
 
 const HR: object = { tag: 'hr' };
 
-function shell(title: string, elements: object[]): object {
+function shell(title: string, elements: object[], template?: string): object {
   return {
     config: { wide_screen_mode: true, update_multi: true },
-    header: { title: { tag: 'plain_text', content: title } },
+    header: {
+      title: { tag: 'plain_text', content: title },
+      ...(template ? { template } : {}),
+    },
     elements,
   };
 }
@@ -219,6 +222,43 @@ export function helpCard(agentName = 'Agent'): object {
       { text: '🆕 新会话', value: { cmd: 'new' } },
     ]),
   ]);
+}
+
+export interface ReloadCardState {
+  phase: 'building' | 'built' | 'failed' | 'restarted';
+  /** 构建日志尾部，building / failed 时展示。 */
+  log?: string;
+  /** 一句话说明：失败原因、重启 pid 等。 */
+  detail?: string;
+}
+
+/**
+ * `/reload` 的流程卡片：构建进度随日志流式更新，重启后由新进程再推一张同款收尾卡。
+ *
+ * 用同一张卡而不是发多条文本，是为了让「重建 + 重启」和普通任务一样有明确的
+ * 开始、过程和结果，用户不用从对话里翻哪条是最终结论。
+ */
+export function reloadCard(state: ReloadCardState): object {
+  const title: Record<ReloadCardState['phase'], string> = {
+    building: '♻️ 正在构建 dist',
+    built: '♻️ 已构建，等待重启',
+    failed: '❌ 重载未完成',
+    restarted: '✅ 重启完成',
+  };
+  const color: Record<ReloadCardState['phase'], string> = {
+    building: 'blue',
+    built: 'blue',
+    failed: 'red',
+    restarted: 'green',
+  };
+  const elements: object[] = [];
+  if (state.detail) elements.push(divMd(escapeMd(state.detail)));
+  if (state.log?.trim()) {
+    elements.push(divMd('**构建日志**'));
+    elements.push(divMd(`\`\`\`\n${escapeCode(state.log.trim())}\n\`\`\``));
+  }
+  if (elements.length === 0) elements.push(divMd('…'));
+  return shell(title[state.phase], elements, color[state.phase]);
 }
 
 function escapeMd(s: string): string {

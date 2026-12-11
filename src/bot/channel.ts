@@ -60,6 +60,7 @@ import { canUseDm, canUseGroup, requireMentionForChat } from '../policy/access';
 import { loadProjectIndex } from '../project';
 import { decideProjectSwitch } from '../project/detect';
 import { memberOf } from './access';
+import { reloadCard } from '../card/templates';
 import { takeReloadNotice } from './reload-notice';
 import { isTaskTurn } from './topic-rules';
 import { scopeIdFor } from './scope';
@@ -1044,7 +1045,12 @@ async function announceReloadRestart(
   try {
     await channel.send(
       notice.chatId,
-      { text: `✓ bridge 已重启完成（pid ${process.pid}），/reload 的新版本已生效。` },
+      {
+        card: reloadCard({
+          phase: 'restarted',
+          detail: `pid ${process.pid} · 新版本已生效`,
+        }),
+      },
       {
         ...(notice.messageId ? { replyTo: notice.messageId } : {}),
         ...(notice.threadId ? { replyInThread: true } : {}),

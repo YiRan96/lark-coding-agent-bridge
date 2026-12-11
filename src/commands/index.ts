@@ -28,7 +28,14 @@ import {
 import { GROUP_MSG_SCOPE, hasGroupMsgScope } from '../bot/app-scope';
 import { requestScopeGrantLink } from '../bot/wizard';
 import { forgetManagedCard, sendManagedCard, updateManagedCard } from '../card/managed';
-import { helpCard, resumeCard, statusCard, workspacesCard } from '../card/templates';
+import {
+  helpCard,
+  reloadCard,
+  resumeCard,
+  statusCard,
+  workspacesCard,
+  type ReloadCardState,
+} from '../card/templates';
 import type { AppConfig, AppPreferences, MessageReplyMode, TenantBrand } from '../config/schema';
 import {
   getAgentStopGraceMs,
@@ -1385,18 +1392,40 @@ async function handleReload(args: string, ctx: CommandContext): Promise<void> {
   const root = dirname(dirname(fileURLToPath(import.meta.url)));
   const buildScript = join(root, 'tools', 'build-safe.mjs');
   if (!existsSync(buildScript)) {
-    await reply(
-      ctx,
-      '当前 dist 没有对应的源码（找不到 `tools/build-safe.mjs`），`/reload` 不可用；' +
-        '改配置请用 `/reconnect`。',
+    await sendManagedCard(
+      ctx.channel,
+      ctx.msg.chatId,
+      reloadCard({
+        phase: 'failed',
+        detail:
+          '当前 dist 没有对应的源码（找不到 tools/build-safe.mjs），/reload 不可用；' +
+          '改配置请用 /reconnect。',
+      }),
+      commandReplyOptions(ctx),
     );
     return;
   }
 
-  await reply(ctx, '⏳ 正在构建 dist…');
-  const built = await runReloadBuild(buildScript, root);
+  const sent = await sendManagedCard(
+    ctx.channel,
+    ctx.msg.chatId,
+    reloadCard({ phase: 'building' }),
+    commandReplyOptions(ctx),
+  );
+  // 构建日志按节流推进同一张卡片；单条更新失败不影响构建本身。
+  const render = async (state: ReloadCardState): Promise<void> => {
+    try {
+      await updateManagedCard(ctx.channel, sent.messageId, reloadCard(state));
+    } catch (err) {
+      log.warn('reload', 'card-update-failed', { err: String(err) });
+    }
+  };
+
+  const built = await runReloadBuild(buildScript, root, (tail) => {
+    void render({ phase: 'building', log: tail });
+  });
   if (!built.ok) {
-    await reply(ctx, `❌ 构建失败，未重启：\n\`\`\`\n${built.tail}\n\`\`\``);
+    await render({ phase: 'failed', detail: '未重启，详见下方日志。', log: built.tail });
     return;
   }
 
@@ -1406,7 +1435,7 @@ async function handleReload(args: string, ctx: CommandContext): Promise<void> {
   });
   const requestFile = join(paths.profileDir, 'control.request');
   const ackFile = join(paths.profileDir, 'control.ack');
-  // 重启落地回执：新进程连上后读到这条，在本会话回一句「已重启完成」。
+  // 重启落地回执：新进程连上后读到这条，在本会话补一张「已重启完成」卡片。
   try {
     writeReloadNotice(paths.profileDir, {
       chatId: ctx.msg.chatId,
@@ -1419,7 +1448,11 @@ async function handleReload(args: string, ctx: CommandContext): Promise<void> {
   try {
     writeFileSync(requestFile, 'exit_when_idle', 'utf8');
   } catch (err) {
-    await reply(ctx, `❌ 构建完成，但重启请求写不进去：${(err as Error).message}`);
+    await render({
+      phase: 'failed',
+      detail: `已构建，但重启请求写不进去：${(err as Error).message}`,
+      log: built.tail,
+    });
     return;
   }
 
@@ -1430,35 +1463,61 @@ async function handleReload(args: string, ctx: CommandContext): Promise<void> {
     await new Promise((resolve) => setTimeout(resolve, 500));
   }
   if (!existsSync(ackFile)) {
-    await reply(ctx, '⚠️ 已构建，但进程没有确认重启（当前版本不认 exit_when_idle）；请用重启脚本拉起。');
+    await render({
+      phase: 'failed',
+      detail: '已构建，但进程没有确认重启（当前版本不认 exit_when_idle）；请用重启脚本拉起。',
+      log: built.tail,
+    });
     return;
   }
-  await reply(ctx, '✓ 已构建，本轮结束后自动重启；新进程连上后我会在这里回一条「已重启完成」。');
+  await render({
+    phase: 'built',
+    detail: '本轮结束后自动重启；新进程连上后会补一张「重启完成」卡片。',
+    log: built.tail,
+  });
+}
+
+/**
+ * 构建输出进卡片前的清洗：剥离 ANSI 颜色码、统一换行。
+ *
+ * tsup 默认给输出上色，卡片代码块不解析转义码，原样塞进去会显示成一排「□[32m」。
+ * 孤立的 \r 是进度刷新，按换行处理，避免同一行被拼在一起。
+ */
+export function stripBuildAnsi(text: string): string {
+  return text.replace(/\u001b\[[0-9;]*[A-Za-z]/g, '').replace(/\r\n?/g, '\n');
 }
 
 function runReloadBuild(
   script: string,
   cwd: string,
+  onProgress?: (tail: string) => void,
 ): Promise<{ ok: boolean; tail: string }> {
   return new Promise((resolve) => {
     const child = spawn(process.execPath, [script], { cwd, stdio: ['ignore', 'pipe', 'pipe'] });
     let output = '';
     const append = (chunk: Buffer): void => {
-      output += chunk.toString();
+      output += stripBuildAnsi(chunk.toString());
       if (output.length > 20_000) output = output.slice(-10_000);
     };
+    const tail = (): string =>
+      output
+        .trim()
+        .split(/\r?\n/)
+        .slice(-12)
+        .map((line) => (line.length > 160 ? `${line.slice(0, 160)}…` : line))
+        .join('\n');
     child.stdout?.on('data', append);
     child.stderr?.on('data', append);
     const timer = setTimeout(() => child.kill('SIGKILL'), RELOAD_BUILD_TIMEOUT_MS);
-    child.on('error', (err) => {
+    // 构建通常几秒结束，节流到 800ms 一次：既能看到进展，又不会刷爆卡片更新。
+    const ticker = onProgress ? setInterval(() => onProgress(tail()), 800) : undefined;
+    const finish = (result: { ok: boolean; tail: string }): void => {
       clearTimeout(timer);
-      resolve({ ok: false, tail: err.message });
-    });
-    child.on('close', (code) => {
-      clearTimeout(timer);
-      const lines = output.trim().split(/\r?\n/);
-      resolve({ ok: code === 0, tail: lines.slice(-15).join('\n') });
-    });
+      if (ticker) clearInterval(ticker);
+      resolve(result);
+    };
+    child.on('error', (err) => finish({ ok: false, tail: err.message }));
+    child.on('close', (code) => finish({ ok: code === 0, tail: tail() }));
   });
 }
 

@@ -32,10 +32,23 @@ export async function sendManagedCard(
   card: object,
   opts: { replyTo?: string; replyInThread?: boolean } = {},
 ): Promise<ManagedCardSendResult> {
-  const { cardId } = await channel.createCard(card);
   const sendOpts = opts.replyTo
     ? { replyTo: opts.replyTo, ...(opts.replyInThread ? { replyInThread: true } : {}) }
     : undefined;
+  let cardId: string;
+  try {
+    ({ cardId } = await channel.createCard(card));
+  } catch (err) {
+    // CardKit 卡片实体依赖应用侧权限（cardkit.v1.card.create 返回空 card_id 时
+    // SDK 直接抛错）。拿不到实体就退回普通卡片消息：内容照常展示，后续更新
+    // 走 message_id 这条路径，与下面 send({cardId}) 失败时的降级一致。
+    log.warn('card', 'managed-create-fallback', {
+      err: err instanceof Error ? err.message : String(err),
+    });
+    const { messageId } = await channel.send(recipientId, { card }, sendOpts);
+    byMessageId.set(messageId, { kind: 'raw-card', sequence: 0 });
+    return { messageId, cardId: '' };
+  }
   let messageId: string;
   try {
     ({ messageId } = await channel.send(recipientId, { cardId }, sendOpts));
