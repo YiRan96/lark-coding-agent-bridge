@@ -27,7 +27,14 @@ import {
   toolDetail,
   toolPhase,
 } from '../card/run-renderer';
-import { MAX_CARD_BLOCK_BYTES, MAX_CARD_FINAL_BYTES, truncateByBytes } from '../card/truncate';
+import {
+  MAX_CARD_FINAL_BYTES,
+  MAX_CONTINUATION_BYTES,
+  MAX_TEXT_BYTES,
+  planReplyPages,
+  splitMarkdownChunks,
+  type ReplyPlan,
+} from '../card/truncate';
 import {
   finalizeIfRunning,
   initialState,
@@ -36,7 +43,8 @@ import {
   reduce,
   type RunState,
 } from '../card/run-state';
-import { renderText } from '../card/text-renderer';
+import { maskEmails } from '../card/mask-email';
+import { renderText, renderTextFull } from '../card/text-renderer';
 import { tryHandleCommand, type Controls } from '../commands';
 import type { AppConfig } from '../config/schema';
 import {
@@ -2228,6 +2236,16 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
         log.fail('stream', err, { mode: replyMode, step: 'progress-stream' });
       }
       await recallIfEmptyStreamedReply(channel, progress, filterForPrefs(latestState), scope);
+      if (controls.profileConfig.agentKind !== 'codex') {
+        await sendReplyContinuations({
+          channel,
+          chatId,
+          scope,
+          replyMode,
+          sendOpts,
+          plan: planCardReply(filterForPrefs(latestState)),
+        });
+      }
       if (controls.profileConfig.agentKind === 'codex') {
         await sendFinalReply({
           channel,
@@ -2293,6 +2311,16 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
         log.fail('stream', err, { mode: replyMode, step: 'progress-stream' });
       }
       await recallIfEmptyStreamedReply(channel, progress, filterForPrefs(latestState), scope);
+      if (controls.profileConfig.agentKind !== 'codex') {
+        await sendReplyContinuations({
+          channel,
+          chatId,
+          scope,
+          replyMode,
+          sendOpts,
+          plan: planTextReply(filterForPrefs(latestState)),
+        });
+      }
       if (controls.profileConfig.agentKind === 'codex') {
         await sendFinalReply({
           channel,
@@ -2550,20 +2578,131 @@ function escapeRegExp(text: string): string {
   return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
-/**
- * 卡片也有大小上限。按最终正文与文本块的字节预算先做截断，避免渲染出一张
- * 发不出去的卡；截断处有明确标注，用户知道内容不完整。
- */
+function cardAnswerText(state: RunState): string {
+  let out = '';
+  let first = true;
+  for (const block of state.blocks) {
+    if (block.kind !== 'text') continue;
+    out += (first ? '' : '\n\n') + block.content;
+    first = false;
+  }
+  return out;
+}
+
+/** 把状态裁到正文前缀（按文本块顺序切片，工具块保留）。 */
+function sliceCardStateToPrefix(state: RunState, prefix: string): RunState {
+  if (prefix.length >= cardAnswerText(state).length) return state;
+  const blocks: RunState['blocks'] = [];
+  let pos = 0;
+  for (const block of state.blocks) {
+    if (block.kind !== 'text') {
+      blocks.push(block);
+      continue;
+    }
+    const start = pos;
+    const end = start + block.content.length;
+    pos = end + 2;
+    if (start >= prefix.length) continue;
+    const content = prefix.slice(start, Math.min(end, prefix.length));
+    if (content.length === 0) continue;
+    blocks.push({ ...block, content, streaming: false });
+  }
+  return {
+    ...state,
+    finalText: state.finalText
+      ? state.finalText.slice(0, Math.min(state.finalText.length, prefix.length))
+      : state.finalText,
+    blocks,
+  };
+}
+
+function planCardReply(state: RunState): ReplyPlan {
+  return planReplyPages(cardAnswerText(state), { primaryMaxBytes: MAX_CARD_FINAL_BYTES });
+}
+
+function applyCardPlan(state: RunState, plan: ReplyPlan): RunState {
+  if (plan.primary.length >= cardAnswerText(state).length && !plan.primaryNotice) return state;
+  const sliced = sliceCardStateToPrefix(state, plan.primary);
+  if (plan.primaryNotice && state.terminal !== 'running') {
+    return {
+      ...sliced,
+      blocks: [...sliced.blocks, { kind: 'text', content: plan.primaryNotice, streaming: false }],
+    };
+  }
+  return sliced;
+}
+
+/** 卡片首页视图：超出单卡预算时只渲染第一页，其余由 sendReplyContinuations 续发。 */
 function clampStateForReply(state: RunState): RunState {
-  const finalText = state.finalText
-    ? truncateByBytes(state.finalText, MAX_CARD_FINAL_BYTES).text
-    : state.finalText;
-  const blocks = state.blocks.map((block) =>
-    block.kind === 'text'
-      ? { ...block, content: truncateByBytes(block.content, MAX_CARD_BLOCK_BYTES).text }
-      : block,
-  );
-  return { ...state, finalText, blocks };
+  return applyCardPlan(state, planCardReply(state));
+}
+
+function planTextReply(state: RunState): ReplyPlan {
+  return planReplyPages(renderTextFull(state), { primaryMaxBytes: MAX_TEXT_BYTES });
+}
+
+/** 发送长回复的续发消息；超过续发上限时改发完整 .md 附件。 */
+async function sendReplyContinuations(input: {
+  channel: LarkChannel;
+  chatId: string;
+  scope: string;
+  replyMode: ReturnType<typeof getMessageReplyMode>;
+  sendOpts: { replyTo: string; replyInThread?: boolean };
+  plan: ReplyPlan;
+}): Promise<void> {
+  if (input.plan.attachment) {
+    const attachment = input.plan.attachment;
+    try {
+      const fileContent = maskEmails(attachment.content);
+      const result = await input.channel.send(
+        input.chatId,
+        {
+          file: {
+            source: Buffer.from(fileContent, 'utf8'),
+            fileName: attachment.fileName,
+          },
+        },
+        input.sendOpts,
+      );
+      requireMessageReceipt(result, 'file');
+      log.info('outbound', 'sent', {
+        ...outboundLogFields(input, 'file', attachment.content, result),
+        fileName: attachment.fileName,
+      });
+      return;
+    } catch (err) {
+      log.warn('outbound', 'attachment-failed', {
+        scope: input.scope,
+        fileName: attachment.fileName,
+        err: err instanceof Error ? err.message : String(err),
+      });
+      // 附件发送失败时退回分段续发，避免完整内容丢失；首页已经发过，只切剩余部分。
+      const remainder = maskEmails(attachment.content.slice(input.plan.primary.length));
+      const chunkBudget = Math.max(1024, MAX_CONTINUATION_BYTES - 64);
+      const chunks = splitMarkdownChunks(remainder, chunkBudget, chunkBudget);
+      for (let idx = 0; idx < chunks.length; idx += 1) {
+        const chunk = chunks[idx]!;
+        const text = `**（续 ${idx + 2}/${chunks.length + 1}）**\n\n${chunk}`;
+        const sent = await input.channel.send(input.chatId, { markdown: text }, input.sendOpts);
+        requireMessageReceipt(sent, 'markdown');
+        log.info('outbound', 'sent', {
+          ...outboundLogFields(input, 'markdown', text, sent),
+          continuation: `${idx + 2}/${chunks.length + 1}`,
+        });
+      }
+      return;
+    }
+  }
+
+  for (let idx = 0; idx < input.plan.continuations.length; idx += 1) {
+    const chunk = maskEmails(input.plan.continuations[idx]!);
+    const result = await input.channel.send(input.chatId, { markdown: chunk }, input.sendOpts);
+    requireMessageReceipt(result, 'markdown');
+    log.info('outbound', 'sent', {
+      ...outboundLogFields(input, 'markdown', chunk, result),
+      continuation: `${idx + 2}/${input.plan.continuations.length + 1}`,
+    });
+  }
 }
 
 async function sendFinalReply(input: {
@@ -2577,10 +2716,9 @@ async function sendFinalReply(input: {
   /** 群聊时把正文里的纯文本 `@名字` 解析成真实 at（飞书不认纯文本 at）。 */
   resolveMentions?: boolean;
 }): Promise<void> {
-  const textBody = renderText(input.state);
+  const fullTextBody = renderTextFull(input.state);
   const mentions = input.cardRenderOptions.mentions ?? [];
   const mentionLine = mentions.map((id) => `<at user_id="${id}"></at>`).join(' ');
-  const body = [mentionLine, textBody].filter(Boolean).join('\n');
   const sendOpts = input.resolveMentions
     ? { ...input.sendOpts, resolveMentionsInText: true }
     : input.sendOpts;
@@ -2588,13 +2726,14 @@ async function sendFinalReply(input: {
   // Nothing deliverable to send (agent produced no text on a clean finish;
   // error/interrupt/timeout keep `body` non-empty via their notices). Skip
   // rather than post an empty card that renders as "(no content)".
-  if (!textBody.trim()) {
+  if (!fullTextBody.trim()) {
     log.info('outbound', 'skip-empty', { scope: input.scope, mode: input.replyMode });
     return;
   }
 
   if (input.replyMode === 'card') {
-    const card = renderCard(clampStateForReply(input.state), input.cardRenderOptions);
+    const plan = planCardReply(input.state);
+    const card = renderCard(applyCardPlan(input.state, plan), input.cardRenderOptions);
     const finalCard = input.resolveMentions
       ? await resolveMentionsInCard(input.channel, input.chatId, card)
       : card;
@@ -2604,26 +2743,39 @@ async function sendFinalReply(input: {
       input.sendOpts,
     );
     requireMessageReceipt(result, 'card');
-    log.info('outbound', 'sent', outboundLogFields(input, 'card', body, result));
-  } else if (input.replyMode === 'markdown') {
-    if (body.trim()) {
-      const result = await input.channel.send(
-        input.chatId,
-        { markdown: body },
-        sendOpts,
-      );
-      requireMessageReceipt(result, 'markdown');
-      log.info('outbound', 'sent', outboundLogFields(input, 'markdown', body, result));
-    }
-  } else if (body.trim()) {
-    const result = await input.channel.send(
-      input.chatId,
-      { markdown: body },
-      sendOpts,
-    );
-    requireMessageReceipt(result, 'text');
-    log.info('outbound', 'sent', outboundLogFields(input, 'text', body, result));
+    log.info('outbound', 'sent', outboundLogFields(input, 'card', plan.primary, result));
+    await sendReplyContinuations({
+      channel: input.channel,
+      chatId: input.chatId,
+      scope: input.scope,
+      replyMode: input.replyMode,
+      sendOpts: input.sendOpts,
+      plan,
+    });
+    return;
   }
+
+  const plan = planTextReply(input.state);
+  const bodyParts = [mentionLine, plan.primary].filter(Boolean);
+  if (plan.primaryNotice) bodyParts.push(plan.primaryNotice);
+  const body = bodyParts.join('\n');
+  if (!body.trim()) return;
+  const result = await input.channel.send(
+    input.chatId,
+    { markdown: body },
+    sendOpts,
+  );
+  const messageType = input.replyMode === 'markdown' ? 'markdown' : 'text';
+  requireMessageReceipt(result, messageType);
+  log.info('outbound', 'sent', outboundLogFields(input, messageType, body, result));
+  await sendReplyContinuations({
+    channel: input.channel,
+    chatId: input.chatId,
+    scope: input.scope,
+    replyMode: input.replyMode,
+    sendOpts: input.sendOpts,
+    plan,
+  });
 }
 
 function requireMessageReceipt(result: { messageId?: string }, type: string): void {

@@ -2,7 +2,7 @@ import { PROGRESS_PARAGRAPHS } from '../core/reply-text';
 import { maskEmails } from './mask-email';
 import type { Block, RunState, ToolEntry } from './run-state';
 import { toolHeaderText } from './tool-render';
-import { MAX_TEXT_BYTES, truncateByBytes } from './truncate';
+import { MAX_TEXT_BYTES, planReplyPages } from './truncate';
 
 function splitProgressText(content: string): { text: string; progress: string[] } {
   const kept: string[] = [];
@@ -35,7 +35,7 @@ function progressStatusLine(progress: string[], terminal: RunState['terminal']):
  *   - No reasoning / thinking output (no place to fold it; would be noise)
  *   - Footer is appended inline at the bottom while running
  */
-export function renderText(state: RunState): string {
+export function renderTextFull(state: RunState): string {
   const parts: string[] = [];
   const progress: string[] = [];
 
@@ -72,8 +72,16 @@ export function renderText(state: RunState): string {
   // Strip raw emails so the Feishu tenant audit doesn't reject the message
   // (see mask-email.ts). Never removes content, so emptiness checks upstream
   // still behave.
-  // 超长回复按字节预算截断：飞书对单条消息有硬上限，超限会直接发送失败。
-  return truncateByBytes(maskEmails(parts.join('\n\n')), MAX_TEXT_BYTES).text;
+  return maskEmails(parts.join('\n\n'));
+}
+
+/**
+ * 单条消息视图：超长时只取首页（续发 / 附件由 sendReplyContinuations 统一发送）。
+ * 完整内容用 `renderTextFull` 取。
+ */
+export function renderText(state: RunState): string {
+  const full = renderTextFull(state);
+  return planReplyPages(full, { primaryMaxBytes: MAX_TEXT_BYTES }).primary;
 }
 
 function renderBlock(block: Block): string {
