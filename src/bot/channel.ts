@@ -2845,8 +2845,9 @@ async function sendFinalReply(input: {
 }
 
 /**
- * 发送回复正文里引用的本地图片：按正文顺序逐张补发成图片消息，挂在原消息回复下。
- * 路径/格式/大小不合格的引用记一条 warn 跳过，不影响其余图片与正文。
+ * 发送回复正文里引用的本地图片：按正文顺序逐张补发，挂在原消息回复下。
+ * 每张图前面先发一条说明（alt 文本，缺失时取引用前最近一行正文），
+ * 图片多了也能一眼区分；不合格的引用记一条 warn 跳过，不影响其余图片与正文。
  */
 async function sendReplyImages(input: {
   channel: LarkChannel;
@@ -2864,6 +2865,23 @@ async function sendReplyImages(input: {
     log.warn('outbound', 'reply-image-skipped', { scope: input.scope, rejected });
   }
   for (const image of images) {
+    if (image.caption) {
+      try {
+        const captionResult = await input.channel.send(
+          input.chatId,
+          { markdown: image.caption },
+          input.sendOpts,
+        );
+        requireMessageReceipt(captionResult, 'image-caption');
+        log.info('outbound', 'sent', outboundLogFields(input, 'image-caption', image.caption, captionResult));
+      } catch (err) {
+        log.warn('outbound', 'image-caption-failed', {
+          scope: input.scope,
+          caption: image.caption,
+          err: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }
     try {
       const source = readFileSync(image.absPath);
       const result = await input.channel.send(

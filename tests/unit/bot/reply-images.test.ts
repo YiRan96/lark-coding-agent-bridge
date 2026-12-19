@@ -73,7 +73,29 @@ describe('resolveReplyImages', () => {
       dir,
     );
     expect(images.map((i) => i.absPath)).toEqual([abs, join(dir, 'b.png')]);
+    expect(images.map((i) => i.caption)).toEqual(['a', 'b']);
     expect(rejected).toEqual([]);
+  });
+
+  it('falls back to the nearest preceding line when alt is empty', () => {
+    const dir = makeDir();
+    touchPng(dir, 'a.png');
+    touchPng(dir, 'b.png');
+    touchPng(dir, 'c.png');
+    const text = [
+      '**改前** 首页截图：',
+      '- ![](a.png)',
+      '没有 alt 的图在下面',
+      '',
+      '![](b.png)',
+      '![](c.png)',
+    ].join('\n');
+    const { images } = resolveReplyImages(text, dir);
+    expect(images.map((i) => i.caption)).toEqual([
+      '改前 首页截图：',
+      '没有 alt 的图在下面',
+      '没有 alt 的图在下面',
+    ]);
   });
 
   it('dedupes repeated refs and reports bad targets', () => {
