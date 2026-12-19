@@ -37,4 +37,34 @@ describe('ActiveRuns interrupt hook', () => {
     expect(runs.interrupt('oc_missing')).toBe(false);
     expect(stopped).toEqual([]);
   });
+
+  it('notifies interrupt listeners immediately on interrupt and stopAll', async () => {
+    const runs = new ActiveRuns();
+    const handle = runs.register('oc_chat', fakeRun());
+    const fired: string[] = [];
+    handle.onInterrupt(() => fired.push('interrupt'));
+
+    runs.interrupt('oc_chat');
+    expect(handle.interrupted).toBe(true);
+    expect(fired).toEqual(['interrupt']);
+
+    const handle2 = runs.register('oc_chat2', fakeRun());
+    const fired2: string[] = [];
+    handle2.onInterrupt(() => fired2.push('stopAll'));
+    await runs.stopAll();
+    expect(handle2.interrupted).toBe(true);
+    expect(fired2).toEqual(['stopAll']);
+  });
+
+  it('fires late subscribers registered after the interrupt', () => {
+    const runs = new ActiveRuns();
+    const handle = runs.register('oc_chat', fakeRun());
+    handle.interrupted = true;
+
+    let fired = false;
+    handle.onInterrupt(() => {
+      fired = true;
+    });
+    expect(fired).toBe(true);
+  });
 });

@@ -3,6 +3,12 @@ import type { AgentRun } from '../agent/types';
 export interface RunHandle {
   run: AgentRun;
   interrupted: boolean;
+  /**
+   * 订阅打断信号，返回取消订阅函数。打断时必须立即通知：事件流可能卡在
+   * 等下一个事件/等 stdout EOF，不主动唤醒的话消费方永远走不到收尾，
+   * 队列锁（pending/runningBatchByScope）会一直占着。
+   */
+  onInterrupt(listener: () => void): () => void;
 }
 
 export interface ActiveRunsOptions {
@@ -39,7 +45,39 @@ export class ActiveRuns {
       throw new Error(`run already active for scope: ${chatId}`);
     }
     this.reservations.delete(chatId);
-    const handle: RunHandle = { run, interrupted: false };
+    let interrupted = false;
+    const interruptListeners = new Set<() => void>();
+    const markInterrupted = (): void => {
+      if (interrupted) return;
+      interrupted = true;
+      for (const listener of [...interruptListeners]) {
+        try {
+          listener();
+        } catch {
+          /* 单个监听器抛错不影响打断流程 */
+        }
+      }
+    };
+    const handle: RunHandle = {
+      run,
+      get interrupted() {
+        return interrupted;
+      },
+      set interrupted(value: boolean) {
+        if (value) markInterrupted();
+        else interrupted = false;
+      },
+      onInterrupt(listener) {
+        if (interrupted) {
+          listener();
+          return () => {};
+        }
+        interruptListeners.add(listener);
+        return () => {
+          interruptListeners.delete(listener);
+        };
+      },
+    };
     this.handles.set(chatId, handle);
     return handle;
   }

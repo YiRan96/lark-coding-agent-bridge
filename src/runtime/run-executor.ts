@@ -165,9 +165,12 @@ export class RunExecutor {
       );
     }
     let cleaned = false;
+    let detachInterrupt: (() => void) | undefined;
     const cleanup = async (waitForExit: boolean): Promise<void> => {
       if (cleaned) return;
       cleaned = true;
+      detachInterrupt?.();
+      detachInterrupt = undefined;
       this.activeRuns.unregister(input.scopeId, run);
       release();
       if (waitForExit) {
@@ -192,6 +195,12 @@ export class RunExecutor {
       now: this.now,
     }), async () => {
       await cleanup(!handle.interrupted);
+    });
+    // 打断（/stop、终止卡片、同发送人新消息顶替）可能发生在事件流卡住的时候：
+    // 主动结束订阅并释放进程池槽位，不依赖底层流自己 EOF。
+    detachInterrupt = handle.onInterrupt(() => {
+      fanout.cancel();
+      void cleanup(false);
     });
 
     return {
@@ -297,9 +306,20 @@ class EventFanout {
     void this.pump();
   }
 
+  /**
+   * 打断时调用：立即把所有订阅者标记为结束并唤醒，避免消费方卡在
+   * `await next()` 上（底层事件流可能永远等不到 EOF）。
+   */
+  cancel(): void {
+    if (this.done) return;
+    this.done = true;
+    this.wakeAll();
+  }
+
   private async pump(): Promise<void> {
     try {
       for await (const event of this.source) {
+        if (this.done) break;
         this.buffer.push(event);
         this.wakeAll();
         if (isTerminalEvent(event)) break;
