@@ -4,7 +4,7 @@ import type {
   NormalizedMessage,
 } from '@larksuite/channel';
 import { createLarkChannel } from '@larksuite/channel';
-import { statSync } from 'node:fs';
+import { readFileSync, statSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { claudeCapability, codexCapability } from '../agent/capability';
 import { modelLabel, normalizeModelSelection, resolveModelArg } from '../agent/models';
@@ -64,6 +64,10 @@ import {
   toPolicyAttachment,
   toPromptAttachment,
 } from '../media/attachment';
+import {
+  resolveReplyImages,
+  stripStateImageRefs,
+} from './reply-images';
 import { canUseDm, canUseGroup, requireMentionForChat } from '../policy/access';
 import { loadProjectIndex } from '../project';
 import { decideProjectSwitch } from '../project/detect';
@@ -2077,6 +2081,10 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
     if (getShowToolCalls(controls.cfg)) return state;
     return { ...state, blocks: state.blocks.filter((b) => b.kind !== 'tool') };
   };
+  // 展示与分页用的状态：按偏好过滤工具块，并去掉正文里的本地图片引用
+  // （引用对应的图片由 sendReplyImages 在回复之后单独补发）。
+  const visibleState = (state: RunState): RunState =>
+    stripStateImageRefs(filterForPrefs(state));
   const cardRenderOptions = {
     ...(callbackAuth
       ? {
@@ -2108,7 +2116,7 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
     // 改动文件必须在 filterForPrefs **之前**取：showToolCalls=false 时工具块会被
     // 整块过滤掉，之后渲染器就再也看不出这一轮动了哪些文件了。
     const allTools = state.blocks.flatMap((b) => (b.kind === 'tool' ? [b.tool] : []));
-    const card = renderCard(clampStateForReply(filterForPrefs(state)), {
+    const card = renderCard(clampStateForReply(visibleState(state)), {
       ...cardRenderOptions,
       changed: changedFiles(allTools),
       // todo 完成度、动作短语与文件名同样要在过滤前算：showToolCalls=false 时工具块会被删掉
@@ -2169,6 +2177,7 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
           sendOpts,
           cardRenderOptions,
           resolveMentions,
+          cwd,
         });
         return;
       }
@@ -2208,7 +2217,7 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
         async (state) => {
           latestState = state;
           finalTerminal = state.terminal;
-          if (shouldOpenProgressStream(filterForPrefs(state))) progress.ensureOpen();
+          if (shouldOpenProgressStream(visibleState(state))) progress.ensureOpen();
           if (cardCtrl) {
             await cardCtrl.update(await renderCardWithMentions(state));
           }
@@ -2223,7 +2232,7 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
           producerStarted: () => producerStarted,
           fallback: async (state) => {
             if (controls.profileConfig.agentKind === 'codex') return;
-            if (renderText(filterForPrefs(state)).trim() === '') return;
+            if (renderText(visibleState(state)).trim() === '') return;
             await channel.send(
               chatId,
               { card: await renderCardWithMentions(state) },
@@ -2235,7 +2244,7 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
         if (controls.profileConfig.agentKind !== 'codex') throw err;
         log.fail('stream', err, { mode: replyMode, step: 'progress-stream' });
       }
-      await recallIfEmptyStreamedReply(channel, progress, filterForPrefs(latestState), scope);
+      await recallIfEmptyStreamedReply(channel, progress, visibleState(latestState), scope);
       if (controls.profileConfig.agentKind !== 'codex') {
         await sendReplyContinuations({
           channel,
@@ -2243,7 +2252,16 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
           scope,
           replyMode,
           sendOpts,
-          plan: planCardReply(filterForPrefs(latestState)),
+          plan: planCardReply(visibleState(latestState)),
+        });
+        await sendReplyImages({
+          channel,
+          chatId,
+          scope,
+          replyMode,
+          sendOpts,
+          state: filterForPrefs(latestState),
+          cwd,
         });
       }
       if (controls.profileConfig.agentKind === 'codex') {
@@ -2256,6 +2274,7 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
           sendOpts,
           cardRenderOptions,
           resolveMentions,
+          cwd,
         });
       }
     } else if (replyMode === 'markdown') {
@@ -2270,7 +2289,7 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
               producerStarted = true;
               if (progress.abandoned()) return;
               markdownCtrl = ctrl;
-              await ctrl.setContent(renderText(filterForPrefs(latestState)));
+              await ctrl.setContent(renderText(visibleState(latestState)));
               await renderDone;
             },
           },
@@ -2286,9 +2305,9 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
         async (state) => {
           latestState = state;
           finalTerminal = state.terminal;
-          if (shouldOpenProgressStream(filterForPrefs(state))) progress.ensureOpen();
+          if (shouldOpenProgressStream(visibleState(state))) progress.ensureOpen();
           if (markdownCtrl) {
-            await markdownCtrl.setContent(renderText(filterForPrefs(state)));
+            await markdownCtrl.setContent(renderText(visibleState(state)));
           }
         },
       );
@@ -2300,7 +2319,7 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
           producerStarted: () => producerStarted,
           fallback: async (state) => {
             if (controls.profileConfig.agentKind === 'codex') return;
-            const body = renderText(filterForPrefs(state));
+            const body = renderText(visibleState(state));
             if (body.trim()) {
               await channel.send(chatId, { markdown: body }, sendOpts);
             }
@@ -2310,7 +2329,7 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
         if (controls.profileConfig.agentKind !== 'codex') throw err;
         log.fail('stream', err, { mode: replyMode, step: 'progress-stream' });
       }
-      await recallIfEmptyStreamedReply(channel, progress, filterForPrefs(latestState), scope);
+      await recallIfEmptyStreamedReply(channel, progress, visibleState(latestState), scope);
       if (controls.profileConfig.agentKind !== 'codex') {
         await sendReplyContinuations({
           channel,
@@ -2318,7 +2337,16 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
           scope,
           replyMode,
           sendOpts,
-          plan: planTextReply(filterForPrefs(latestState)),
+          plan: planTextReply(visibleState(latestState)),
+        });
+        await sendReplyImages({
+          channel,
+          chatId,
+          scope,
+          replyMode,
+          sendOpts,
+          state: filterForPrefs(latestState),
+          cwd,
         });
       }
       if (controls.profileConfig.agentKind === 'codex') {
@@ -2331,6 +2359,7 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
           sendOpts,
           cardRenderOptions,
           resolveMentions,
+          cwd,
         });
       }
     } else {
@@ -2357,6 +2386,7 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
         sendOpts,
         cardRenderOptions,
         resolveMentions,
+        cwd,
       });
     }
   } catch (err) {
@@ -2715,8 +2745,12 @@ async function sendFinalReply(input: {
   cardRenderOptions: { signCallback?: (action: string) => string; mentions?: string[] };
   /** 群聊时把正文里的纯文本 `@名字` 解析成真实 at（飞书不认纯文本 at）。 */
   resolveMentions?: boolean;
+  /** 本轮工作目录：回复里引用的本地图片必须落在这个目录内才会发送。 */
+  cwd: string;
 }): Promise<void> {
-  const fullTextBody = renderTextFull(input.state);
+  const state = stripStateImageRefs(input.state);
+  const hasImageRefs = cardAnswerText(input.state).includes('![');
+  const fullTextBody = renderTextFull(state);
   const mentions = input.cardRenderOptions.mentions ?? [];
   const mentionLine = mentions.map((id) => `<at user_id="${id}"></at>`).join(' ');
   const sendOpts = input.resolveMentions
@@ -2726,14 +2760,27 @@ async function sendFinalReply(input: {
   // Nothing deliverable to send (agent produced no text on a clean finish;
   // error/interrupt/timeout keep `body` non-empty via their notices). Skip
   // rather than post an empty card that renders as "(no content)".
+  // 只有图片引用、没有正文时仍要把图片发出去。
   if (!fullTextBody.trim()) {
-    log.info('outbound', 'skip-empty', { scope: input.scope, mode: input.replyMode });
+    if (!hasImageRefs) {
+      log.info('outbound', 'skip-empty', { scope: input.scope, mode: input.replyMode });
+      return;
+    }
+    await sendReplyImages({
+      channel: input.channel,
+      chatId: input.chatId,
+      scope: input.scope,
+      replyMode: input.replyMode,
+      sendOpts: input.sendOpts,
+      state: input.state,
+      cwd: input.cwd,
+    });
     return;
   }
 
   if (input.replyMode === 'card') {
-    const plan = planCardReply(input.state);
-    const card = renderCard(applyCardPlan(input.state, plan), input.cardRenderOptions);
+    const plan = planCardReply(state);
+    const card = renderCard(applyCardPlan(state, plan), input.cardRenderOptions);
     const finalCard = input.resolveMentions
       ? await resolveMentionsInCard(input.channel, input.chatId, card)
       : card;
@@ -2752,30 +2799,92 @@ async function sendFinalReply(input: {
       sendOpts: input.sendOpts,
       plan,
     });
+    await sendReplyImages({
+      channel: input.channel,
+      chatId: input.chatId,
+      scope: input.scope,
+      replyMode: input.replyMode,
+      sendOpts: input.sendOpts,
+      state: input.state,
+      cwd: input.cwd,
+    });
     return;
   }
 
-  const plan = planTextReply(input.state);
+  const plan = planTextReply(state);
   const bodyParts = [mentionLine, plan.primary].filter(Boolean);
   if (plan.primaryNotice) bodyParts.push(plan.primaryNotice);
   const body = bodyParts.join('\n');
-  if (!body.trim()) return;
-  const result = await input.channel.send(
-    input.chatId,
-    { markdown: body },
-    sendOpts,
-  );
-  const messageType = input.replyMode === 'markdown' ? 'markdown' : 'text';
-  requireMessageReceipt(result, messageType);
-  log.info('outbound', 'sent', outboundLogFields(input, messageType, body, result));
-  await sendReplyContinuations({
+  if (body.trim()) {
+    const result = await input.channel.send(
+      input.chatId,
+      { markdown: body },
+      sendOpts,
+    );
+    const messageType = input.replyMode === 'markdown' ? 'markdown' : 'text';
+    requireMessageReceipt(result, messageType);
+    log.info('outbound', 'sent', outboundLogFields(input, messageType, body, result));
+    await sendReplyContinuations({
+      channel: input.channel,
+      chatId: input.chatId,
+      scope: input.scope,
+      replyMode: input.replyMode,
+      sendOpts: input.sendOpts,
+      plan,
+    });
+  }
+  await sendReplyImages({
     channel: input.channel,
     chatId: input.chatId,
     scope: input.scope,
     replyMode: input.replyMode,
     sendOpts: input.sendOpts,
-    plan,
+    state: input.state,
+    cwd: input.cwd,
   });
+}
+
+/**
+ * 发送回复正文里引用的本地图片：按正文顺序逐张补发成图片消息，挂在原消息回复下。
+ * 路径/格式/大小不合格的引用记一条 warn 跳过，不影响其余图片与正文。
+ */
+async function sendReplyImages(input: {
+  channel: LarkChannel;
+  chatId: string;
+  scope: string;
+  replyMode: ReturnType<typeof getMessageReplyMode>;
+  sendOpts: { replyTo: string; replyInThread?: boolean };
+  state: RunState;
+  cwd: string;
+}): Promise<void> {
+  const text = cardAnswerText(input.state);
+  if (!text.includes('![')) return;
+  const { images, rejected } = resolveReplyImages(text, input.cwd);
+  if (rejected.length > 0) {
+    log.warn('outbound', 'reply-image-skipped', { scope: input.scope, rejected });
+  }
+  for (const image of images) {
+    try {
+      const source = readFileSync(image.absPath);
+      const result = await input.channel.send(
+        input.chatId,
+        { image: { source } },
+        input.sendOpts,
+      );
+      requireMessageReceipt(result, 'image');
+      log.info('outbound', 'sent', {
+        ...outboundLogFields(input, 'image', image.target, result),
+        path: image.absPath,
+        bytes: source.length,
+      });
+    } catch (err) {
+      log.warn('outbound', 'image-failed', {
+        scope: input.scope,
+        path: image.absPath,
+        err: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
 }
 
 function requireMessageReceipt(result: { messageId?: string }, type: string): void {
